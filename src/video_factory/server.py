@@ -157,6 +157,15 @@ class VoiceResult(Model):
     next_step: str
 
 
+class VoiceInfo(Model):
+    voice_id: str
+    name: str
+    category: str | None = None
+    description: str | None = None
+    labels: dict[str, str | None] = Field(default_factory=dict)
+    preview_url: str | None = None
+
+
 class VideoModelInfo(Model):
     id: str
     longest_clip_seconds: int | None
@@ -176,10 +185,10 @@ def _next_step(p: Project, waiting_voice: int) -> str:
         return f"Show the user the script (get_script) and the price of ${usd:.2f}. After they agree, call render_video with the amount they agreed to."
     if p.status == "done":
         return "Finished. Give the user the file path. look_at_video shows you frames of it."
+    if p.script is None:
+        return "There is no script. If `error` names a cause, fix it; then call change_script with instructions='Try again', or create_video."
     if p.status == "cancelled":
         return "Cancelled. render_video continues from the finished pieces."
-    if p.script is None:
-        return "The script could not be written. Read `error`, fix the cause, then call change_script with instructions='Try again', or create_video."
     return "Read `error`. Change what it names, then call render_video again; finished pieces are kept."
 
 
@@ -216,8 +225,10 @@ def _idle(store: Store, project_id: str) -> Project:
 
 
 def _queue_plan(settings: Settings, store: Store, project_id: str, args: str = "{}") -> None:
-    store.enqueue(project_id, "plan", args)
-    store.update(project_id, lambda p: (setattr(p, "status", "planning"), setattr(p, "error", ""), None)[-1])
+    def change(p: Project) -> None:
+        p.status, p.error = "planning", ""
+
+    store.enqueue(project_id, "plan", args, change)
     ensure_worker(settings, store)
 
 
@@ -391,6 +402,7 @@ def create_video(
         project = store.create(brief)
 
         def setup(p: Project) -> None:
+            p.mock = settings.mock
             p.video_model = settings.video_model(quality)
             p.resolution = RESOLUTION[quality]
             p.auto_approve_usd = auto_approve_usd
@@ -638,6 +650,10 @@ def redo_shot(
         cast = {f"character:{c.id}" for c in script.characters}
         if shot is None and shot_id != "music" and shot_id not in cast:
             raise InputError(f"There is no shot {shot_id!r}. Call get_script to see the ids.")
+        if shot and shot.visual == "source_clip":
+            raise InputError(
+                f"{shot_id} is a piece of the film. Use change_script to choose another moment (source_start)."
+            )
         if shot:
             shot.prompt = prompt or shot.prompt
             shot.motion = motion or shot.motion
@@ -690,11 +706,13 @@ def look_at_video(project_id: ProjectId, frames: Annotated[int, Field(ge=4, le=2
 @mcp.tool(annotations={**READ, "openWorldHint": True})
 def list_voices(
     search: Annotated[str, Field(description="Words such as 'deep british male'", max_length=100)] = "",
-) -> list[dict[str, str]]:
+) -> list[VoiceInfo]:
     """ElevenLabs voices on the user's account, with ids for voice_id."""
     with _Friendly():
         settings, _ = _open()
-        return speech.list_voices(settings, search)
+        return [
+            VoiceInfo(**{**v, "labels": v.get("labels") or {}}) for v in speech.list_voices(settings, search)
+        ]
 
 
 @mcp.tool(annotations={**READ, "openWorldHint": True})

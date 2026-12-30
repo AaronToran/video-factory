@@ -128,6 +128,7 @@ class Http:
                     part.unlink(missing_ok=True)
                 return _Reply(200, reply.headers, b"")
 
+        may_have_arrived = False
         for attempt in range(1, attempts + 1):
             last = attempt == attempts
             try:
@@ -139,8 +140,13 @@ class Http:
                         f"The connection to {name} broke while it was working, so it is not known whether the "
                         "request went through or was charged. It was not sent again automatically."
                     ) from None
+                may_have_arrived |= not unsent
                 if last:
-                    raise ProviderError(f"{name} could not be reached. Check the internet connection.", retryable=True) from None
+                    raise ProviderError(
+                        f"{name} could not be reached. Check the internet connection.",
+                        retryable=True,
+                        unsent=not may_have_arrived,
+                    ) from None
                 pause(_backoff(attempt), tick)
                 continue
 

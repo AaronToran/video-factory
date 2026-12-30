@@ -102,23 +102,27 @@ class Store:
         with self._db() as db:
             row = db.execute("SELECT body FROM projects WHERE id=?", (project_id,)).fetchone()
         if row is None:
-            raise InputError(f"There is no project called {project_id!r}. Use list_projects to see them.")
+            raise InputError(f"There is no project called {project_id!r}. Use list_videos to see them.")
         return Project.model_validate_json(row["body"])
 
     def update(self, project_id: str, change: Callable[[Project], None]) -> Project:
         """Read, change and write in one transaction, so two processes cannot overwrite each other."""
         with self._tx() as db:
-            row = db.execute("SELECT body FROM projects WHERE id=?", (project_id,)).fetchone()
-            if row is None:
-                raise InputError(f"There is no project called {project_id!r}.")
-            project = Project.model_validate_json(row["body"])
-            change(project)
-            project = Project.model_validate(project.model_dump())
-            project.updated_at = time.time()
-            db.execute(
-                "UPDATE projects SET updated_at=?, body=? WHERE id=?",
-                (project.updated_at, project.model_dump_json(), project_id),
-            )
+            return self._change(db, project_id, change)
+
+    @staticmethod
+    def _change(db: sqlite3.Connection, project_id: str, change: Callable[[Project], None]) -> Project:
+        row = db.execute("SELECT body FROM projects WHERE id=?", (project_id,)).fetchone()
+        if row is None:
+            raise InputError(f"There is no project called {project_id!r}.")
+        project = Project.model_validate_json(row["body"])
+        change(project)
+        project = Project.model_validate(project.model_dump())
+        project.updated_at = time.time()
+        db.execute(
+            "UPDATE projects SET updated_at=?, body=? WHERE id=?",
+            (project.updated_at, project.model_dump_json(), project_id),
+        )
         return project
 
     def list(self, limit: int = 20) -> list[Project]:
@@ -129,7 +133,10 @@ class Store:
         return [Project.model_validate_json(r["body"]) for r in rows]
 
     # --- jobs -------------------------------------------------------------------
-    def enqueue(self, project_id: str, kind: str, args: str = "{}") -> int:
+    def enqueue(
+        self, project_id: str, kind: str, args: str = "{}", change: Callable[[Project], None] | None = None
+    ) -> int:
+        """Queue a job. `change` is applied to the project in the same transaction."""
         self.reap()
         try:
             with self._tx() as db:
@@ -137,6 +144,8 @@ class Store:
                     "INSERT INTO jobs(project_id,kind,args,created_at) VALUES (?,?,?,?)",
                     (project_id, kind, args, time.time()),
                 )
+                if change:
+                    self._change(db, project_id, change)
                 return int(cur.lastrowid or 0)
         except sqlite3.IntegrityError:
             raise InputError(
@@ -173,12 +182,20 @@ class Store:
                 (stage, max(0.0, min(1.0, progress)), job_id, os.getpid()),
             )
 
-    def finish(self, job_id: int, state: str, error: str = "") -> None:
+    def owns(self, job_id: int) -> bool:
+        with self._db() as db:
+            row = db.execute("SELECT state, pid FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return row is not None and row["state"] == "running" and row["pid"] == os.getpid()
+
+    def finish(self, job_id: int, state: str, error: str = "") -> bool:
+        """Close the job. Returns True if nobody asked to cancel it in the meantime."""
         with self._tx() as db:
             db.execute(
                 "UPDATE jobs SET state=?, error=?, finished_at=?, progress=CASE WHEN ?='done' THEN 1 ELSE progress END WHERE id=? AND pid=?",
                 (state, error, time.time(), state, job_id, os.getpid()),
             )
+            row = db.execute("SELECT cancel, state FROM jobs WHERE id=?", (job_id,)).fetchone()
+            return row is not None and not row["cancel"] and row["state"] == state
 
     def request_cancel(self, project_id: str) -> bool:
         with self._tx() as db:
@@ -249,12 +266,12 @@ class Store:
         with self._tx() as db:
             db.execute("UPDATE spend SET state='released' WHERE id=? AND state='reserved'", (spend_id,))
 
-    def spent(self, project_id: str) -> float:
+    def spent(self, project_id: str, item: str = "") -> float:
         with self._db() as db:
             return float(
                 db.execute(
-                    "SELECT COALESCE(SUM(COALESCE(actual,reserved)),0) FROM spend WHERE project_id=? AND state!='released'",
-                    (project_id,),
+                    "SELECT COALESCE(SUM(COALESCE(actual,reserved)),0) FROM spend WHERE project_id=? AND state!='released' AND (?='' OR item=?)",
+                    (project_id, item, item),
                 ).fetchone()[0]
             )
 

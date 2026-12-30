@@ -58,6 +58,8 @@ def run_job(settings: Settings, store: Store, job: dict) -> None:
             raise Cancelled("Cancelled.")
 
     def fail(state: str, message: str) -> None:
+        if not store.owns(job_id):
+            return  # handed to another worker, which now decides what the project says
         for secret in settings.secrets():
             message = message.replace(secret, "[key]")
 
@@ -79,12 +81,10 @@ def run_job(settings: Settings, store: Store, job: dict) -> None:
             studio.plan(args.get("instructions"), stage)
         else:
             studio.render(stage)
-        store.finish(job_id, "done")
-        if job["kind"] == "plan":
+        go_on = store.finish(job_id, "done")
+        if job["kind"] == "plan" and go_on:
             auto_render(settings, store, project_id)
     except Cancelled:
-        if store.beat(job_id) and (store.latest_job(project_id) or {}).get("pid") not in (None, os.getpid()):
-            return  # another worker took this job over
         fail("cancelled", "Cancelled. Finished pieces are kept; call render_video to go on.")
     except FactoryError as e:
         log.warning("%s failed: %s", project_id, type(e).__name__)
@@ -105,13 +105,7 @@ def approve(settings: Settings, store: Store, project_id: str, usd: float) -> No
         p.status = "rendering"
         p.error = ""
 
-    before = store.get(project_id).status
-    store.update(project_id, change)
-    try:
-        store.enqueue(project_id, "render")
-    except FactoryError:
-        store.update(project_id, lambda p: setattr(p, "status", before))
-        raise
+    store.enqueue(project_id, "render", change=change)
 
 
 def auto_render(settings: Settings, store: Store, project_id: str) -> bool:

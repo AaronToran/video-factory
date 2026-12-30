@@ -23,6 +23,10 @@ log = logging.getLogger(__name__)
 
 
 
+class ClipFailed(ProviderError):
+    """The service tried and could not make this clip."""
+
+
 class JobExpired(ProviderError):
     """The job ended without a clip or a charge. Order it again with a new idempotency key."""
 
@@ -395,7 +399,7 @@ def _failure(http: Http, job: RemoteJob, status: str, error: object) -> Provider
     if job.service == "openrelay" and status == "expired":
         return JobExpired("OpenRelay had no free machine for 30 minutes, so the clip expired. Nothing was charged.", retryable=True)
     note = " Nothing was charged." if job.service == "openrelay" else ""
-    return ProviderError(f"{job.model} could not make this clip ({status}): {said}{note}")
+    return ClipFailed(f"{job.model} could not make this clip ({status}): {said}{note}")
 
 
 def _download(http: Http, state: dict, own_url: str, base: str, out: Path, tick: Tick) -> None:

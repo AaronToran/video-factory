@@ -78,7 +78,7 @@ lower qualities are scaled up.
 | `mixed` (default) | Mostly animation, with some stills under a moving camera and some code-drawn scenes | |
 | `ai_video` | Every shot animated | about 25% more |
 | `stills` | Pictures with camera moves | far less, about $0.06 for each picture |
-| `motion_graphics` | Animated diagrams, titles and simple cartoons drawn by code | almost nothing |
+| `motion_graphics` | Animated diagrams, titles and simple cartoons drawn by code | about $0.20 a scene, free with `claude_code` |
 
 For a 15 minute film in one go for about $90, use `standard` with `mixed`, and set the limit to $100.
 
@@ -91,10 +91,11 @@ For a 15 minute film in one go for about $90, use `standard` with `mixed`, and s
 - **Your own ceiling:** `VF_MAX_PROJECT_USD` (120) and `VF_MAX_DAILY_USD` (150) in `.env`. Your AI cannot go above them.
 
 Money is set aside before each purchase, and the render stops when the limit is reached. Writing the script happens before the
-price is known; it costs a few cents, and never more than $3. Some services bill a minimum length or charge for a clip that
+price is known; it costs a few cents, and at most `VF_MAX_SCRIPT_USD` (3) for each project, rewrites included. Some services bill a minimum length or charge for a clip that
 failed, so also set a limit in your OpenRouter, ElevenLabs and OpenRelay accounts.
 
 Finished pieces are kept. After a failure, a cancel or a restart, `render_video` goes on from there and does not buy them again.
+Changing one shot buys only that shot. The film may get a little longer or shorter instead of changing the others.
 
 ## Connect your AI
 
@@ -179,7 +180,7 @@ Files are in `data/projects/<project_id>/output/`: the video, and `description.t
   were tested against copies of their documented answers. Start with one short `draft` or `standard` video.
 - Generated shots can still get faces, hands or an outfit wrong. That is what `look_at_video` and `redo_shot` are for.
 - The video services decide what they accept. Some refuse famous characters. A refused picture stops the render with the reason;
-  a refused clip becomes a picture with a camera move, and a warning says so.
+  a refused or failed clip becomes a picture with a camera move, and a warning says so; `redo_shot` tries it again.
 - `lipsync` is experimental. Without it, mouths do not match the words.
 - Copy-protected films (DVD, Blu-ray, streaming downloads) cannot be read, and the factory does not remove protection.
 - **Rights.** Private watching is one thing; posting is another. Crossovers and film clips use other people's work, sites scan for

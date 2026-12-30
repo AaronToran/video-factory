@@ -224,7 +224,7 @@ def test_signed_link_is_the_fallback_and_never_gets_the_key(server, settings, tm
 
 def test_failed_jobs(server, settings, tmp_path):
     poll = f"GET {OPENROUTER_BASE_URL}/videos/{JOB_ID}"
-    for text, kind in (("Generated video rejected by content moderation.", ModerationError), ("GPU exploded", ProviderError)):
+    for text, kind in (("Generated video rejected by content moderation.", ModerationError), ("GPU exploded", video.ClipFailed)):
         server({poll: httpx.Response(200, json={"id": JOB_ID, "status": "failed", "error": text})})
         with pytest.raises(ProviderError, match=text) as error:
             video.wait(settings, waiting_job(), tmp_path / "a.mp4", lambda: None)
@@ -264,7 +264,7 @@ def test_openrelay_without_a_picture_uses_the_text_model(server, settings):
     ("status", "code", "kind", "retryable"),
     [
         ("failed", "content_policy_violation", ModerationError, False),
-        ("failed", "internal_error", ProviderError, False),
+        ("failed", "internal_error", video.ClipFailed, False),
         ("expired", "expired", video.JobExpired, True),
     ],
 )

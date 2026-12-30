@@ -12,10 +12,12 @@ import math
 import os
 import shutil
 import threading
+import time
+import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -37,9 +39,11 @@ from .providers import images, llm, prices, sound, speech, video
 from .store import Store
 from .styles import resolve_style
 
-PLANNING_CAP_USD = 3.0
+PLANNING = ("script writing", "film transcript")
+SCENE_USD = 0.20
 LLM_CALL_USD = 0.40
 LINE_GAP = 0.15
+KEY_LIFETIME_SECONDS = 23 * 3600  # OpenRouter recognises a repeated order for 24 hours
 VOICE_TAIL = 0.35
 LIPSYNC_MODEL = "heygen/heygen-video-1"
 RESOLUTION = {"draft": "480p", "standard": "720p", "premium": "1080p"}
@@ -94,7 +98,7 @@ class Studio:
         job_id: int = 0,
         tick: Callable[[], None] = lambda: None,
     ):
-        self.s = settings
+        self.s = settings = replace(settings, mock=project.mock)
         self.store = store
         self.p = project
         self.job_id = job_id
@@ -144,8 +148,8 @@ class Studio:
             self.store.release(ref)
             raise
         except ProviderError as e:
-            # A clear refusal (4xx) costs nothing. If it is unclear whether we were charged, count it as spent.
-            if e.status and 400 <= e.status < 500:
+            # A clear refusal (4xx) or "unavailable" costs nothing. If it is unclear, count it as spent.
+            if e.unsent or (e.status and (400 <= e.status < 500 or e.status in (503, 529))):
                 self.store.release(ref)
             else:
                 self.store.settle(ref)
@@ -162,22 +166,36 @@ class Studio:
         return result
 
     def ask(
-        self, system: str, user: str, model: type, pictures: list[Path], *, cap: float | None = None
+        self,
+        system: str,
+        user: str,
+        model: type,
+        pictures: list[Path],
+        *,
+        item: str = "script writing",
+        usd: float = LLM_CALL_USD,
+        cap: float | None = None,
     ) -> Any:
         spent: list[float] = []
         answer: list[Any] = []
+        problem: list[Exception] = []
 
         def call() -> float | None:
-            answer.append(
-                llm.complete_json(
-                    self.s, system, user, model, images=pictures, tick=self.tick, on_cost=spent.append
+            try:
+                answer.append(
+                    llm.complete_json(
+                        self.s, system, user, model, images=pictures, tick=self.tick, on_cost=spent.append
+                    )
                 )
-            )
+            except Exception as e:
+                if not spent:
+                    raise
+                problem.append(e)  # an answer was paid for before this went wrong: record what it cost first
             return sum(spent) if spent else None
 
-        self.buy(
-            "script writing", LLM_CALL_USD if self.s.llm_provider == "openrouter" else 0.0, call, cap=cap
-        )
+        self.buy(item, usd if self.s.llm_provider == "openrouter" else 0.0, call, cap=cap)
+        if problem:
+            raise problem[0]
         return answer[0]
 
     # --- models ---------------------------------------------------------------------------------------
@@ -202,13 +220,16 @@ class Studio:
         source = Path(self.brief.source_media or "")
         info = film.check_source(source)
         stat = source.stat()
-        key = digest("film", str(source), stat.st_size, stat.st_mtime_ns, self.s.stt_model, self.mark)
+        beside = [p for kind in (".srt", ".vtt") if (p := source.with_suffix(kind)).is_file()]
+        words_from = [(str(p), p.stat().st_mtime_ns) for p in beside] or self.has_sound_service()
+        key = digest(
+            "film", str(source), stat.st_size, stat.st_mtime_ns, words_from, self.s.stt_model, self.mark
+        )
         cache = self.assets / f"film-{key}.json"
         sheets = [self.assets / f"film-{key}-{i}.jpg" for i in range(3)]
         if not cache.is_file():
             scenes = [(s.start, s.end) for s in film.find_scenes(source, self.tick)]
-            beside = [source.with_suffix(kind) for kind in (".srt", ".vtt")]
-            words = next((film.read_subtitles(p) for p in beside if p.is_file()), [])
+            words = film.read_subtitles(beside[0]) if beside else []
             if not words and info.has_audio:
                 words = self._transcribe(source, info.duration, key)
             tmp = cache.with_suffix(".tmp")
@@ -247,11 +268,12 @@ class Studio:
         return result[0]
 
     def _planning_cap(self) -> float:
+        """Script work may use VF_MAX_SCRIPT_USD per project without asking, over the whole life of the project."""
+        used = sum(self.store.spent(self.p.id, item) for item in PLANNING)
+        free = max(0.0, self.s.max_script_usd - used)
         return max(
-            self.p.approved_usd or 0.0, min(PLANNING_CAP_USD + self._planning_base, self.s.max_project_usd)
+            self.p.approved_usd or 0.0, min(self.store.spent(self.p.id) + free, self.s.max_project_usd)
         )
-
-    _planning_base = 0.0
 
     def voices(self) -> dict[str, str]:
         if self.s.mock or not self.s.elevenlabs_api_key or self.brief.voice_source == "caller":
@@ -268,16 +290,40 @@ class Studio:
             return {}
 
     def plan(self, instructions: str | None, stage: Stage) -> None:
-        self._planning_base = self.store.spent(self.p.id)
         stage("Studying the film" if self.brief.source_media else "Writing the script", 0.1)
         footage = self.load_film()
         stage("Writing the script", 0.4)
 
+        drafts = self.assets / "drafts"
+        drafts.mkdir(exist_ok=True)
+
         def ask(system: str, user: str, model: type, pictures: list[Path]) -> Any:
-            return self.ask(system, user, model, pictures, cap=self._planning_cap())
+            # A long script takes many paid answers. Keep each, so that an interruption does not buy them again.
+            kept = (
+                drafts / f"{digest(system, user, model.__name__, [p.name for p in pictures], self.mark)}.json"
+            )
+            if kept.is_file():
+                return model.model_validate_json(kept.read_text())
+            answer = self.ask(system, user, model, pictures, cap=self._planning_cap())
+            tmp = kept.with_suffix(".tmp")
+            tmp.write_text(answer.model_dump_json())
+            _publish(tmp, kept)
+            return answer
+
+        try:
+            script = self._write(instructions, footage, ask)
+        except (ProviderError, BudgetError, ConfigError, Cancelled):
+            raise  # nothing wrong with the answers so far
+        except Exception:
+            shutil.rmtree(drafts, ignore_errors=True)
+            raise
+        self.save_script(script)
+        shutil.rmtree(drafts, ignore_errors=True)
+
+    def _write(self, instructions: str | None, footage: planner.Film | None, ask: planner.Ask) -> Script:
 
         if instructions:
-            script = planner.revise_script(
+            return planner.revise_script(
                 self.script,
                 instructions,
                 self.brief,
@@ -286,17 +332,15 @@ class Studio:
                 voices=self.voices(),
                 ask=ask,
             )
-        else:
-            script = planner.write_script(
-                self.brief,
-                max_ai=self.max_ai_seconds(),
-                film=footage,
-                voices=self.voices(),
-                ask=ask,
-                tick=self.tick,
-                whole=self.s.mock,
-            )
-        self.save_script(script)
+        return planner.write_script(
+            self.brief,
+            max_ai=self.max_ai_seconds(),
+            film=footage,
+            voices=self.voices(),
+            ask=ask,
+            tick=self.tick,
+            whole=self.s.mock,
+        )
 
     def save_script(self, script: Script) -> None:
         def change(p: Project) -> None:
@@ -366,6 +410,17 @@ class Studio:
             else:
                 need[shot.id] = planner.speech_seconds(shot.lines)
         want = {s.id: max(s.duration, need[s.id]) for s in self.script.shots}
+        kept = {
+            s.id: self.p.lengths[s.id][1]
+            for s in self.script.shots
+            if s.id in self.p.lengths
+            and self.p.lengths[s.id][0] == s.duration
+            and self.p.lengths[s.id][1] >= need[s.id] - 1e-6
+        }
+        others = sum(v for k, v in want.items() if k not in kept)
+        if kept and sum(kept.values()) + others <= MAX_DURATION_SECONDS:
+            want |= kept  # these are made already; a slightly longer film beats buying them again
+            return {k: math.ceil(v * FPS - 1e-6) / FPS for k, v in want.items()}
         planned = self.script.planned_seconds
         extra = sum(want.values()) - planned
         slack = {
@@ -415,7 +470,24 @@ class Studio:
         model = video.get_model(self.s, LIPSYNC_MODEL) if self.use_lipsync(shot) else self.video_model()
         longest = max(model.durations or [10])
         count = max(1, math.ceil(seconds / (longest * 1.1) - 1e-6))
-        return model, [video.pick_duration(model, seconds / count)] * count
+        # All but the last are used whole, so each next clip can start from the exact last frame.
+        return model, [longest] * (count - 1) + [video.pick_duration(model, seconds - longest * (count - 1))]
+
+    def clip_paths(self, shot: Shot, seconds: float, previous: str, spoken: list) -> list[Path]:
+        """Bought footage. The name depends only on what is ordered, not on how it is trimmed."""
+        model, clips = self.clip_plan(shot, seconds)
+        key = (
+            self.picture_path(shot).name,
+            previous,
+            shot.motion,
+            model.id,
+            self.resolution_for(model),
+            spoken,
+            self.native_audio(model, shot),
+            self.p.takes.get(shot.id, 1),
+            self.mark,
+        )
+        return [self.assets / f"clip-{digest(key, clips[: i + 1])}.mp4" for i in range(len(clips))]
 
     def resolution_for(self, model: video.VideoModel) -> str:
         wanted = self.p.resolution
@@ -444,6 +516,7 @@ class Studio:
 
     def raw_paths(self, seconds: dict[str, float]) -> dict[str, Path]:
         """The finished, normalised picture for every shot."""
+        self._clips: dict[str, list[Path]] = {}
         paths: dict[str, Path] = {}
         voices: dict[str, list[tuple[str, int]]] = {}
         for v in self.voice_lines():
@@ -477,22 +550,9 @@ class Studio:
                 elif shot.visual == "still":
                     key = digest("still", self.picture_path(shot).name, shot.motion, length, self.size)
                 else:
-                    model, clips = self.clip_plan(shot, length)
                     spoken = voices.get(shot.id, []) if self.use_lipsync(shot) else []
-                    key = digest(
-                        "ai",
-                        self.picture_path(shot).name,
-                        previous,
-                        shot.motion,
-                        model.id,
-                        self.resolution_for(model),
-                        clips,
-                        length,
-                        spoken,
-                        self.native_audio(model, shot),
-                        take,
-                        self.mark,
-                    )
+                    self._clips[shot.id] = self.clip_paths(shot, length, previous, spoken)
+                    key = digest("ai", [p.name for p in self._clips[shot.id]], length, self.size)
                 paths[shot.id] = self.assets / f"shot-{key}.mov"
                 previous = paths[shot.id].name
         return paths
@@ -543,7 +603,8 @@ class Studio:
         pictures = {
             self.picture_path(s)
             for s in todo
-            if s.visual == "still" or (s.visual == "ai_video" and s.id in firsts)
+            if s.visual == "still"
+            or (s.visual == "ai_video" and s.id in firsts and not self._clips[s.id][0].is_file())
         }
         count = sum(not p.is_file() for p in sheets | pictures)
         if count:
@@ -556,7 +617,9 @@ class Studio:
             if shot.visual != "ai_video":
                 continue
             model, clips = self.clip_plan(shot, seconds[shot.id])
-            for length in clips:
+            for length, path in zip(clips, self._clips[shot.id], strict=True):
+                if path.is_file():
+                    continue
                 clip_usd += self.clip_price(model, length, shot)
                 clip_seconds += length
                 clip_count += 1
@@ -573,7 +636,7 @@ class Studio:
             lines.append(
                 CostLine(
                     item="Code-drawn scenes",
-                    usd=graphics * 0.12,
+                    usd=graphics * SCENE_USD,
                     detail=f"{graphics} scenes written by the script model",
                 )
             )
@@ -644,7 +707,19 @@ class Studio:
             raise InputError(f"There is no line {line_id!r}. Call get_voice_script for the current list.")
         tmp = target.path.with_name(f"tmp-{threading.get_ident()}-{target.path.name}")
         try:
-            seconds = shots.clean_voice(src, tmp, start=start, end=end, gain_db=gain_db, tick=self.tick)
+            if words:
+                # Trimming silence would shift the caller's timings, so cut by the words themselves.
+                begin = max(0.0, words[0].start - 0.08)
+                spoken_until = (start or 0.0) + words[-1].end + 0.3
+                start = (start or 0.0) + begin
+                end = min(end, spoken_until) if end is not None else spoken_until
+                words = [
+                    Word(text=w.text, start=max(0.0, w.start - begin), end=max(0.0, w.end - begin))
+                    for w in words
+                ]
+            seconds = shots.clean_voice(
+                src, tmp, start=start, end=end, gain_db=gain_db, trim=not words, tick=self.tick
+            )
             timing = words or speech.estimate_words(target.line.text, seconds)
             if any(w.start < 0 or w.end < w.start or w.start > seconds + 0.5 for w in timing):
                 raise InputError(f"The word timings for {line_id} do not fit its {seconds:.1f} s of audio.")
@@ -766,34 +841,38 @@ class Studio:
             audio=voice,
         )
         usd = self.clip_price(model, length, shot)
-        orders = waits = 0
+        expired = waits = 0
         while True:
             self.tick()
-            known = self.store.remote(memory)
-            if known:
-                job, ref = video.RemoteJob.from_json(known["body"]), known["spend_id"]
+            row = self.store.remote(memory)
+            if row and "ordering" not in json.loads(row["body"]):
+                job, ref = video.RemoteJob.from_json(row["body"]), row["spend_id"]
             else:
-                job, ref = self._order_clip(shot, request, usd, memory, orders)
+                job, ref = self._order_clip(shot, request, usd, memory, row)
             try:
                 cost = video.wait(self.s, job, tmp, self.tick)
             except video.JobExpired:
                 self.store.forget_remote(memory)
                 self.store.release(ref)
-                orders += 1
-                if orders == 3:
+                expired += 1
+                if expired == 3:
                     raise
-            except ProviderError as e:
-                if e.retryable:  # still running, or paid for but not downloaded: ask again, never order again
-                    waits += 1
-                    if waits == 3:
-                        raise
-                    continue
+            except (video.ClipFailed, ModerationError):
                 self.store.forget_remote(memory)
                 if job.service == "openrelay":
                     self.store.release(ref)
                 else:
                     self.store.settle(ref)  # OpenRouter may charge for a clip that failed; count it as spent
                 raise
+            except ProviderError as e:
+                if e.status in (404, 410):  # the service no longer knows this clip
+                    self.store.forget_remote(memory)
+                    self.store.settle(ref)
+                    raise
+                # Ordered and probably paid for: remember it, whatever went wrong while asking for it.
+                waits += 1
+                if not e.retryable or waits == 3:
+                    raise
             else:
                 self.store.settle(ref, cost)
                 _publish(tmp, out)
@@ -801,46 +880,71 @@ class Studio:
                 return
 
     def _order_clip(
-        self, shot: Shot, request: video.VideoRequest, usd: float, memory: str, orders: int
+        self, shot: Shot, request: video.VideoRequest, usd: float, memory: str, row: dict | None
     ) -> tuple[video.RemoteJob, int]:
-        ref = 0
-        if not self.s.mock:
-            ref = self.store.reserve(
-                self.p.id,
-                f"clip {shot.id}",
-                usd,
-                project_cap=self.p.approved_usd or 0.0,
-                daily_cap=self.s.max_daily_usd,
-            )
+        """Order a clip. The order is written down before it is sent: if this process is stopped before the answer
+        arrives, the next try repeats the same order with the same key, and the service does not sell it twice."""
+        if row and time.time() - row["created_at"] > KEY_LIFETIME_SECONDS:
+            self.store.settle(row["spend_id"])
+            row = None
+        if row:
+            key, ref = json.loads(row["body"])["ordering"], row["spend_id"]
+        else:
+            key, ref = uuid.uuid4().hex, 0
+            if not self.s.mock:
+                ref = self.store.reserve(
+                    self.p.id,
+                    f"clip {shot.id}",
+                    usd,
+                    project_cap=self.p.approved_usd or 0.0,
+                    daily_cap=self.s.max_daily_usd,
+                )
+            self.store.remember_remote(memory, self.p.id, ref, json.dumps({"ordering": key}))
         try:
-            job = video.submit(self.s, request, digest(memory, self.job_id, orders), tick=self.tick)
+            job = video.submit(self.s, request, key, tick=self.tick)
         except (ModerationError, ConfigError, InputError):
+            self.store.forget_remote(memory)
             self.store.release(ref)
             raise
         except ProviderError as e:
-            if e.status and 400 <= e.status < 500:
+            refused = e.status and 400 <= e.status < 500 and e.status not in (408, 409)
+            if refused or (e.unsent and not row):
+                self.store.forget_remote(memory)
                 self.store.release(ref)
             raise
         self.store.remember_remote(memory, self.p.id, ref, job.to_json())
         return job, ref
 
     def make_ai_video(
-        self, shot: Shot, seconds: float, voice: Path | None, previous: Path | None, out: Path
+        self,
+        shot: Shot,
+        seconds: float,
+        voice: Path | None,
+        previous: Path | None,
+        out: Path,
+        bought: list[Path],
     ) -> None:
         model, clips = self.clip_plan(shot, seconds)
-        if previous is not None:
+        if bought[0].is_file():
+            first = bought[0]  # already made, so its first picture is not needed
+        elif previous is not None:
             first = out.with_name(f"first-{out.stem}.png")
             shots.last_frame(previous, first)
         else:
             first = self.make_picture(shot)
         lipsync = voice if self.use_lipsync(shot) else None
         parts: list[Path] = []
+        # Where each clip ends in the shot. Only the last one is trimmed; if they are short, all slow down a little.
+        slower = max(1.0, seconds / sum(clips))
+        ends = [round(sum(clips[: i + 1]) * slower * FPS) for i in range(len(clips) - 1)] + [
+            round(seconds * FPS)
+        ]
         try:
             for i, length in enumerate(clips):
-                clip = self.assets / f"clip-{out.stem}-{i}.mp4"
+                clip = bought[i]
                 self.make_clip(shot, model, length, first, lipsync if i == 0 else None, clip)
                 part = self.assets / f"part-{out.stem}-{i}.mov"
-                frames = round(seconds * FPS * (i + 1) / len(clips)) - round(seconds * FPS * i / len(clips))
+                frames = ends[i] - (ends[i - 1] if i else 0)
                 shots.normalise(
                     clip,
                     part,
@@ -853,8 +957,9 @@ class Studio:
                 parts.append(part)
                 if i + 1 < len(clips):
                     first = self.assets / f"last-{out.stem}-{i}.png"
-                    shots.last_frame(part, first)
-        except ProviderError as e:
+                    shots.last_frame(clip, first)
+        except (ModerationError, video.ClipFailed) as e:
+            # Only for this clip itself. No credit, no connection or a bad key must stop the render instead.
             if previous is not None or not first.is_file() or parts:
                 raise
             # The picture is already paid for: animate it with a camera move instead of losing the whole video.
@@ -882,7 +987,9 @@ class Studio:
         problem = ""
         for _ in range(3):
             self.tick()
-            scene = self.ask(motion.MOTION_GUIDE, user + problem, MotionScene, [])
+            scene = self.ask(
+                motion.MOTION_GUIDE, user + problem, MotionScene, [], item=f"drawing {shot.id}", usd=SCENE_USD
+            )
             faults = motion.check_html(scene.html)
             if not faults:
                 try:
@@ -902,7 +1009,13 @@ class Studio:
         shots.still(self.make_picture(plain), out, size=self.size, seconds=seconds, move="in", tick=self.tick)
 
     def make_shot(
-        self, shot: Shot, seconds: float, voice: Path | None, previous: Path | None, out: Path
+        self,
+        shot: Shot,
+        seconds: float,
+        voice: Path | None,
+        previous: Path | None,
+        out: Path,
+        bought: list[Path],
     ) -> None:
         if out.is_file():
             return
@@ -931,7 +1044,7 @@ class Studio:
                 tick=self.tick,
             )
         else:
-            self.make_ai_video(shot, seconds, voice, previous, out)
+            self.make_ai_video(shot, seconds, voice, previous, out, bought)
 
     def _parallel(
         self, jobs: list[tuple[str, Callable[[], None]]], done: Callable[[int, int], None]
@@ -947,8 +1060,14 @@ class Studio:
                 error = future.exception()
                 if isinstance(error, Cancelled):
                     fatal = fatal or error
-                elif isinstance(error, (BudgetError, ConfigError)) or (
-                    error and not isinstance(error, FactoryError)
+                elif error and (
+                    isinstance(error, (BudgetError, ConfigError))
+                    or not isinstance(error, FactoryError)
+                    or (
+                        isinstance(error, ProviderError)
+                        and not isinstance(error, ModerationError)
+                        and error.status in (401, 402, 403)
+                    )
                 ):
                     fatal = error if fatal is None or isinstance(fatal, Cancelled) else fatal
                 elif error:
@@ -986,6 +1105,9 @@ class Studio:
             total += seconds[shot.id]
         voices, words = self._shot_voices(lines, starts)
         raw = self.raw_paths(seconds)
+        bought = self._clips
+        lengths = {s.id: (s.duration, seconds[s.id]) for s in script.shots}
+        self.p = self.store.update(self.p.id, lambda p: setattr(p, "lengths", lengths))
 
         todo = [s for s in script.shots if not raw[s.id].is_file()]
         cast = {c for s in todo if s.visual in ("ai_video", "still") for c in s.characters}
@@ -1001,7 +1123,14 @@ class Studio:
             previous: Path | None = None
             for shot in group:
                 with self._only_maker(raw[shot.id]):
-                    self.make_shot(shot, seconds[shot.id], voices.get(shot.id), previous, raw[shot.id])
+                    self.make_shot(
+                        shot,
+                        seconds[shot.id],
+                        voices.get(shot.id),
+                        previous,
+                        raw[shot.id],
+                        bought.get(shot.id, []),
+                    )
                 previous = raw[shot.id]
 
         def run_sfx(shot: Shot) -> None:

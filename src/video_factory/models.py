@@ -184,5 +184,9 @@ class Project(Model):
     warnings: list[str] = Field(default_factory=list)
     # Shot id -> number of the current take. Bumped to regenerate only that shot.
     takes: dict[str, int] = Field(default_factory=dict)
+    # Shot id -> (planned seconds, final seconds) once rendered, so that changing one shot leaves the others alone.
+    lengths: dict[str, tuple[float, float]] = Field(default_factory=dict)
+    # Practice projects stay practice, whichever worker picks them up.
+    mock: bool = False
     output: str | None = None
     output_seconds: float | None = None

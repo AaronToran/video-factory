@@ -220,7 +220,7 @@ def write_script(
             SceneShots,
             images,
         )
-        shots.extend(part.shots)
+        shots.extend(_known_cast(part.shots, outline.characters))
     for i, shot in enumerate(shots, 1):
         shot.id = f"s{i:03d}"
     fields = outline.model_dump(exclude={"scenes"})
@@ -231,6 +231,17 @@ def write_script(
             shot.duration *= MAX_DURATION_SECONDS / total
     script = Script.model_validate({**fields, "shots": [s.model_dump() for s in shots]})
     return finish(script, brief, max_ai, film, voices)
+
+
+def _known_cast(shots: list[Shot], cast: list[Character]) -> list[Shot]:
+    """One stray name must not throw away a script that is already paid for."""
+    known = {c.id for c in cast}
+    for shot in shots:
+        shot.characters = [c for c in shot.characters if c in known]
+        for line in shot.lines:
+            if line.speaker not in known:
+                line.speaker = "narrator"
+    return shots
 
 
 def revise_script(
@@ -285,7 +296,8 @@ def revise_script(
             if c.voice_id not in voices:
                 c.voice_id = old[c.id].voice_id if c.id in old else None
         data["characters"] = [c.model_dump() for c in changes.characters]
-    data["shots"] = [by_id[i].model_dump() for i in order]
+    cast = [Character.model_validate(c) for c in data["characters"]]
+    data["shots"] = [s.model_dump() for s in _known_cast([by_id[i] for i in order], cast)]
     return check(Script.model_validate(data), brief, film)
 
 

@@ -55,6 +55,7 @@ class Settings:
     default_voice_id: str = "JBFqnCBsd6RMkjVDRZzb"
     max_project_usd: float = 120.0
     max_daily_usd: float = 150.0
+    max_script_usd: float = 3.0
     concurrency: int = 3
     mock: bool = False
 
@@ -116,6 +117,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         default_voice_id=values.get("VF_DEFAULT_VOICE_ID") or d.default_voice_id,
         max_project_usd=_number(values, "VF_MAX_PROJECT_USD", d.max_project_usd, 0, 100_000),
         max_daily_usd=_number(values, "VF_MAX_DAILY_USD", d.max_daily_usd, 0, 100_000),
+        max_script_usd=_number(values, "VF_MAX_SCRIPT_USD", d.max_script_usd, 0, 1000),
         concurrency=int(_number(values, "VF_CONCURRENCY", d.concurrency, 1, 16)),
         mock=(values.get("VF_MOCK", "0").lower() in ("1", "true", "yes", "on")),
     )

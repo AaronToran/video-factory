@@ -22,8 +22,9 @@ class BudgetError(FactoryError):
 class ProviderError(FactoryError):
     """An outside service failed."""
 
-    def __init__(self, message: str, *, retryable: bool = False, status: int | None = None):
+    def __init__(self, message: str, *, retryable: bool = False, status: int | None = None, unsent: bool = False):
         super().__init__(message)
+        self.unsent = unsent  # the service certainly did not get the request, so nothing was charged
         self.retryable = retryable
         self.status = status
 

@@ -234,3 +234,44 @@ def test_cancel_and_continue(monkeypatch):
 def test_setup_report_never_shows_keys(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-verysecretvalue123")
     assert "verysecret" not in json.dumps(call("check_setup"))
+
+
+def test_exact_word_times_survive_leading_silence(tmp_path):
+    s = make(voice_source="caller")
+    line = call("get_voice_script", project_id=s["project_id"])["lines"][0]["line_id"]
+    voice = tone(tmp_path / "v.wav", 1.5)
+    late = tmp_path / "late.wav"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", str(voice), "-af", "adelay=2000:all=1", str(late)], check=True
+    )
+    words = [{"text": "Hi", "start": 2.0, "end": 2.6}, {"text": "you", "start": 2.8, "end": 3.4}]
+    r = call(
+        "submit_voice",
+        project_id=s["project_id"],
+        takes=[{"line_id": line, "audio_path": str(late), "words": words}],
+    )
+    assert r["rejected"] == {}
+    settings, store = server._open()
+    kept = next(
+        v for v in Studio(settings, store, store.get(s["project_id"])).voice_lines() if v.line_id == line
+    )
+    data = json.loads(kept.words_path.read_text())
+    assert data["words"][0]["start"] == pytest.approx(0.08, abs=0.01)
+    assert data["seconds"] == pytest.approx(1.58, abs=0.1)
+
+
+def test_list_voices():
+    assert call("list_voices")["result"][0]["voice_id"]
+
+
+def test_subtitles_added_later_are_used(tmp_path):
+    film = tmp_path / "film.mp4"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=6", str(film)], check=True
+    )
+    s = make(mode="film_commentary", source_media=str(film), idea="x 6 seconds")
+    settings, store = server._open()
+    studio = Studio(settings, store, store.get(s["project_id"]))
+    assert studio.load_film().words == []
+    film.with_suffix(".srt").write_text("1\n00:00:01,000 --> 00:00:03,000\nHello there.\n")
+    assert [w.text for w in studio.load_film().words] == ["Hello", "there."]
