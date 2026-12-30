@@ -12,11 +12,14 @@ and gives back one MP4 file.
 
 ## Set up
 
-You need macOS with [Homebrew](https://brew.sh). On the Mac this was built on, steps 1 and 2 are already done.
+You need macOS with [Homebrew](https://brew.sh).
 
 1. Install the tools: `brew install uv ffmpeg node`
-2. In this folder:
+2. Download the project, then install its parts from inside its folder:
 
+```bash
+git clone https://github.com/AaronToran/video-factory.git
+```
 ```bash
 uv sync
 ```
@@ -99,13 +102,15 @@ Changing one shot buys only that shot. The film may get a little longer or short
 
 ## Connect your AI
 
-For an AI on this Mac that starts MCP servers itself:
+Replace `/path/to/video-factory` below with the full path of this folder (`pwd` prints it).
+
+For an AI on this Mac that starts MCP servers itself (if it cannot find `uv`, give the full path that `which uv` prints):
 
 ```json
 {
   "mcpServers": {
     "video-factory": {
-      "command": "/opt/homebrew/bin/uv",
+      "command": "uv",
       "args": ["run", "--directory", "/path/to/video-factory", "video-factory", "serve"]
     }
   }

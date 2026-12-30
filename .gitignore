@@ -1,4 +1,8 @@
+# Keys. Only the empty example is shared.
 .env
+.env.*
+!.env.example
+
 .venv/
 __pycache__/
 .pytest_cache/
@@ -7,3 +11,8 @@ node_modules/
 data/
 *.log
 .DS_Store
+
+# Editors and local AI settings
+.idea/
+.vscode/
+.claude/settings.local.json
