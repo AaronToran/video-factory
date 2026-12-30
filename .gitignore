@@ -16,3 +16,32 @@ data/
 .idea/
 .vscode/
 .claude/settings.local.json
+
+# Finished videos and anything they are made from, wherever they are saved
+output/
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.mp3
+*.wav
+*.m4a
+*.aiff
+*.flac
+*.ogg
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.srt
+*.vtt
+*.ass
+
+# Project database and backups
+*.db
+*.db-*
+*.bundle
+
+# Key files
+*.pem
+*.key
