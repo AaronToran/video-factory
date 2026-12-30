@@ -1201,7 +1201,11 @@ class Studio:
             on_progress=lambda x: stage("Editing", 0.86 + 0.12 * x),
         )
         for problem in check.inspect(
-            final, total, self.size, expect_audio=bool(voices or (music and music.is_file()))
+            final,
+            total,
+            self.size,
+            expect_audio=bool(voices or (music and music.is_file())),
+            tick=self.tick,
         ):
             self.warn(f"Check this: {problem}")
         (out_dir / "description.txt").write_text(self.description(), encoding="utf-8")
