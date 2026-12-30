@@ -242,7 +242,10 @@ class Studio:
         if self.s.mock or not self.s.elevenlabs_api_key or self.brief.voice_source == "caller":
             return {}
         try:
-            return {v["voice_id"]: v["description"] for v in speech.list_voices(self.s, "")[:40]}
+            return {
+                v["voice_id"]: f"{v['name']}. {v.get('description') or ''}"
+                for v in speech.list_voices(self.s, "")[:40]
+            }
         except ProviderError as e:
             self.warn(
                 f"Could not read your ElevenLabs voices, so every character uses the default voice: {e}"
@@ -276,6 +279,7 @@ class Studio:
                 voices=self.voices(),
                 ask=ask,
                 tick=self.tick,
+                whole=self.s.mock,
             )
         self.save_script(script)
 
@@ -512,7 +516,11 @@ class Studio:
 
         chars = sum(len(v.line.text) for v in self.voice_lines() if not v.ready)
         if chars and self.brief.voice_source == "elevenlabs":
-            lines.append(CostLine(item="Voice", usd=prices.tts_cost(chars), detail=f"{chars} characters"))
+            lines.append(
+                CostLine(
+                    item="Voice", usd=prices.tts_cost(chars, self.s.tts_model), detail=f"{chars} characters"
+                )
+            )
 
         todo = [s for s in self.script.shots if not raw[s.id].is_file()]
         sheets = {self.sheet_path(c) for s in todo if s.visual in ("ai_video", "still") for c in s.characters}
@@ -659,7 +667,7 @@ class Studio:
                 )
             )
 
-        self.buy(f"voice for {v.line_id}", prices.tts_cost(len(v.line.text)), call)
+        self.buy(f"voice for {v.line_id}", prices.tts_cost(len(v.line.text), self.s.tts_model), call)
         seconds = shots.join_audio([(raw, 0.0)], v.path.with_suffix(".part.wav"), self.tick)
         self._save_words(v, words or speech.estimate_words(v.line.text, seconds), seconds)
         _publish(v.path.with_suffix(".part.wav"), v.path)
@@ -732,46 +740,63 @@ class Studio:
             audio=voice,
         )
         usd = self.clip_price(model, length, shot)
-        for attempt in range(3):
+        orders = waits = 0
+        while True:
             self.tick()
             known = self.store.remote(memory)
             if known:
                 job, ref = video.RemoteJob.from_json(known["body"]), known["spend_id"]
             else:
-                ref = (
-                    0
-                    if self.s.mock
-                    else self.store.reserve(
-                        self.p.id,
-                        f"clip {shot.id}",
-                        usd,
-                        project_cap=self.p.approved_usd or 0.0,
-                        daily_cap=self.s.max_daily_usd,
-                    )
-                )
-                try:
-                    job = video.submit(self.s, request, digest(memory, self.job_id, attempt))
-                except FactoryError as e:
-                    if (
-                        isinstance(e, ModerationError)
-                        or not isinstance(e, ProviderError)
-                        or (e.status and 400 <= e.status < 500)
-                    ):
-                        self.store.release(ref)
-                    raise
-                self.store.remember_remote(memory, self.p.id, ref, job.to_json())
+                job, ref = self._order_clip(shot, request, usd, memory, orders)
             try:
                 cost = video.wait(self.s, job, tmp, self.tick)
-            except ProviderError as e:
+            except video.JobExpired:
                 self.store.forget_remote(memory)
-                self.store.release(ref)  # services bill only clips that complete
-                if isinstance(e, ModerationError) or not e.retryable or attempt == 2:
+                self.store.release(ref)
+                orders += 1
+                if orders == 3:
                     raise
-                continue
-            self.store.settle(ref, cost)
-            self.store.forget_remote(memory)
-            _publish(tmp, out)
-            return
+            except ProviderError as e:
+                if e.retryable:  # still running, or paid for but not downloaded: ask again, never order again
+                    waits += 1
+                    if waits == 3:
+                        raise
+                    continue
+                self.store.forget_remote(memory)
+                if job.service == "openrelay":
+                    self.store.release(ref)
+                else:
+                    self.store.settle(ref)  # OpenRouter may charge for a clip that failed; count it as spent
+                raise
+            else:
+                self.store.settle(ref, cost)
+                _publish(tmp, out)
+                self.store.forget_remote(memory)
+                return
+
+    def _order_clip(
+        self, shot: Shot, request: video.VideoRequest, usd: float, memory: str, orders: int
+    ) -> tuple[video.RemoteJob, int]:
+        ref = 0
+        if not self.s.mock:
+            ref = self.store.reserve(
+                self.p.id,
+                f"clip {shot.id}",
+                usd,
+                project_cap=self.p.approved_usd or 0.0,
+                daily_cap=self.s.max_daily_usd,
+            )
+        try:
+            job = video.submit(self.s, request, digest(memory, self.job_id, orders), tick=self.tick)
+        except (ModerationError, ConfigError, InputError):
+            self.store.release(ref)
+            raise
+        except ProviderError as e:
+            if e.status and 400 <= e.status < 500:
+                self.store.release(ref)
+            raise
+        self.store.remember_remote(memory, self.p.id, ref, job.to_json())
+        return job, ref
 
     def make_ai_video(
         self, shot: Shot, seconds: float, voice: Path | None, previous: Path | None, out: Path
@@ -787,7 +812,7 @@ class Studio:
         try:
             for i, length in enumerate(clips):
                 clip = self.assets / f"clip-{out.stem}-{i}.mp4"
-                self.make_clip(shot, i, model, length, first, lipsync if i == 0 else None, clip)
+                self.make_clip(shot, model, length, first, lipsync if i == 0 else None, clip)
                 part = self.assets / f"part-{out.stem}-{i}.mov"
                 frames = round(seconds * FPS * (i + 1) / len(clips)) - round(seconds * FPS * i / len(clips))
                 shots.normalise(
@@ -819,6 +844,11 @@ class Studio:
 
     def make_motion(self, shot: Shot, seconds: float, out: Path) -> None:
         width, height = self.size
+        if self.s.mock:
+            shots.still(
+                self.make_picture(shot), out, size=self.size, seconds=seconds, move="in", tick=self.tick
+            )
+            return
         user = (
             f"Frame: {width}x{height}. Length: {seconds:.3f} seconds.\nScene: {shot.prompt}\nMovement: {shot.motion}\n"
             f"Words to show: {shot.on_screen_text or 'none'}\nStyle: {self.look()}"

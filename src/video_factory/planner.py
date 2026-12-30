@@ -169,7 +169,14 @@ def _film_text(film: Film, start: float, end: float, limit: int) -> str:
 
 
 def write_script(
-    brief: Brief, *, max_ai: float, film: Film | None, voices: dict[str, str], ask: Ask, tick: Tick
+    brief: Brief,
+    *,
+    max_ai: float,
+    film: Film | None,
+    voices: dict[str, str],
+    ask: Ask,
+    tick: Tick,
+    whole: bool = False,
 ) -> Script:
     rules = _rules(brief, max_ai, voices)
     cast = "".join(f"\n- {c.model_dump_json(exclude={'reference_images'})}" for c in brief.characters)
@@ -178,7 +185,7 @@ def write_script(
         + (f"Use these characters exactly as given (same id, look and voice_id):{cast}\n" if cast else "")
     )
     images = film.sheets if film else []
-    if brief.duration_seconds <= SCENE_SECONDS * 1.4:
+    if whole or brief.duration_seconds <= SCENE_SECONDS * 1.4:
         film_text = _film_text(film, 0, film.seconds, 60_000) if film else ""
         script = ask(SYSTEM, f"{base}{film_text}\nWrite the complete script.", Script, images)
         tick()
