@@ -12,8 +12,9 @@ import math
 import os
 import shutil
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,11 @@ class VoiceLine:
     following: str
 
     @property
+    def version(self) -> tuple[str, int]:
+        """Changes when the calling AI sends a line again, although the file name stays the same."""
+        return self.path.name, self.path.stat().st_mtime_ns if self.path.is_file() else 0
+
+    @property
     def words_path(self) -> Path:
         return self.path.with_suffix(".json")
 
@@ -100,6 +106,8 @@ class Studio:
         self.size = SIZES[project.brief.aspect]
         self.mark = "mock" if settings.mock else "real"
         self._motion_lock = threading.Lock()
+        self._makers: dict[Path, threading.RLock] = {}
+        self._makers_lock = threading.Lock()
         self._warn_lock = threading.Lock()
 
     def tick(self) -> None:
@@ -182,6 +190,12 @@ class Studio:
         return float(min(15, max(self.video_model().durations or [10])))
 
     # --- planning -------------------------------------------------------------------------------------
+    def film_length_only(self) -> planner.Film | None:
+        """Enough to check a script the caller wrote, without studying a two-hour film inside one tool call."""
+        if self.brief.mode != "film_commentary":
+            return None
+        return planner.Film(film.check_source(Path(self.brief.source_media or "")).duration, [], [], [])
+
     def load_film(self) -> planner.Film | None:
         if self.brief.mode != "film_commentary":
             return None
@@ -193,7 +207,8 @@ class Studio:
         sheets = [self.assets / f"film-{key}-{i}.jpg" for i in range(3)]
         if not cache.is_file():
             scenes = [(s.start, s.end) for s in film.find_scenes(source, self.tick)]
-            words = film.read_subtitles(source)
+            beside = [source.with_suffix(kind) for kind in (".srt", ".vtt")]
+            words = next((film.read_subtitles(p) for p in beside if p.is_file()), [])
             if not words and info.has_audio:
                 words = self._transcribe(source, info.duration, key)
             tmp = cache.with_suffix(".tmp")
@@ -430,9 +445,9 @@ class Studio:
     def raw_paths(self, seconds: dict[str, float]) -> dict[str, Path]:
         """The finished, normalised picture for every shot."""
         paths: dict[str, Path] = {}
-        voices: dict[str, list[str]] = {}
+        voices: dict[str, list[tuple[str, int]]] = {}
         for v in self.voice_lines():
-            voices.setdefault(v.shot_id, []).append(v.path.name)
+            voices.setdefault(v.shot_id, []).append(v.version)
         for group in self._chain():
             previous = ""
             for shot in group:
@@ -645,9 +660,20 @@ class Studio:
         tmp.write_text(json.dumps({"seconds": seconds, "words": [w.model_dump() for w in words]}))
         _publish(tmp, v.words_path)
 
+    @contextmanager
+    def _only_maker(self, path: Path) -> Iterator[None]:
+        """Two shots can need the same file (a repeated line, for example). The second one waits and finds it made."""
+        with self._makers_lock:
+            lock = self._makers.setdefault(path, threading.RLock())
+        with lock:
+            yield
+
     def make_voice(self, v: VoiceLine) -> None:
-        if v.ready:
-            return
+        with self._only_maker(v.path):
+            if not v.ready:
+                self._record(v)
+
+    def _record(self, v: VoiceLine) -> None:
         raw = v.path.with_name(f"raw-{v.path.stem}.mp3")
         words: list[Word] = []
 
@@ -674,17 +700,18 @@ class Studio:
         raw.unlink(missing_ok=True)
 
     def make_image(self, out: Path, prompt: str, references: list[Path], label: str, aspect: str) -> None:
-        if out.is_file():
-            return
-        tmp = out.with_name(f"tmp-{out.name}")
-        self.buy(
-            label,
-            prices.image_cost(self.s),
-            lambda: images.generate_image(
-                self.s, prompt, tmp, aspect=aspect, references=references, tick=self.tick
-            ),
-        )
-        _publish(tmp, out)
+        with self._only_maker(out):
+            if out.is_file():
+                return
+            tmp = out.with_name(f"tmp-{out.name}")
+            self.buy(
+                label,
+                prices.image_cost(self.s),
+                lambda: images.generate_image(
+                    self.s, prompt, tmp, aspect=aspect, references=references, tick=self.tick
+                ),
+            )
+            _publish(tmp, out)
 
     def make_sheet(self, cid: str) -> None:
         c = next(c for c in self.script.characters if c.id == cid)
@@ -717,7 +744,6 @@ class Studio:
     def make_clip(
         self,
         shot: Shot,
-        index: int,
         model: video.VideoModel,
         length: int,
         first: Path,
@@ -869,9 +895,11 @@ class Studio:
                 "\n\nYour last attempt failed. Fix these problems and return the whole scene again:\n- "
                 + "\n- ".join(faults)
             )
-        raise MediaError(
-            f"Shot {shot.id}: the code-drawn scene did not work after 3 tries. {'; '.join(faults)[:400]}"
+        self.warn(
+            f"Shot {shot.id} is a still picture because its code-drawn scene did not work: {'; '.join(faults)[:300]}"
         )
+        plain = shot.model_copy(update={"characters": []})
+        shots.still(self.make_picture(plain), out, size=self.size, seconds=seconds, move="in", tick=self.tick)
 
     def make_shot(
         self, shot: Shot, seconds: float, voice: Path | None, previous: Path | None, out: Path
@@ -914,8 +942,10 @@ class Studio:
         with ThreadPoolExecutor(self.s.concurrency) as pool:
             futures = {pool.submit(fn): name for name, fn in jobs}
             for n, future in enumerate(as_completed(futures), 1):
+                if future.cancelled():  # never started, because another piece stopped everything
+                    continue
                 error = future.exception()
-                if isinstance(error, Cancelled) or future.cancelled():
+                if isinstance(error, Cancelled):
                     fatal = fatal or error
                 elif isinstance(error, (BudgetError, ConfigError)) or (
                     error and not isinstance(error, FactoryError)
@@ -970,11 +1000,16 @@ class Studio:
         def run_chain(group: list[Shot]) -> None:
             previous: Path | None = None
             for shot in group:
-                self.make_shot(shot, seconds[shot.id], voices.get(shot.id), previous, raw[shot.id])
+                with self._only_maker(raw[shot.id]):
+                    self.make_shot(shot, seconds[shot.id], voices.get(shot.id), previous, raw[shot.id])
                 previous = raw[shot.id]
 
         def run_sfx(shot: Shot) -> None:
             out = self.sfx_path(shot, seconds[shot.id])
+            with self._only_maker(out):
+                make_sfx(shot, out)
+
+        def make_sfx(shot: Shot, out: Path) -> None:
             if out.is_file():
                 return
             length, tmp = min(22.0, max(0.5, seconds[shot.id])), out.with_name(f"tmp-{out.name}")
@@ -1097,7 +1132,7 @@ class Studio:
             if len(parts) == 1:
                 voices[shot_id] = parts[0][0]
                 continue
-            out = self.assets / f"speech-{digest([p.name for p, _ in parts])}.wav"
+            out = self.assets / f"speech-{digest([v.version for v in group])}.wav"
             if not out.is_file():
                 tmp = out.with_name(f"tmp-{out.name}")
                 shots.join_audio(parts, tmp, self.tick)

@@ -406,7 +406,7 @@ def create_video(
         project = store.update(project.id, setup)
         if script:
             studio = Studio(settings, store, project)
-            studio.save_script(check(script, brief, studio.load_film() if brief.source_media else None))
+            studio.save_script(check(script, brief, studio.film_length_only()))
             auto_render(settings, store, project.id)
         else:
             _queue_plan(settings, store, project.id)
@@ -468,7 +468,7 @@ def change_script(
         if script:
             _check_files(script.characters, None)
             studio = Studio(settings, store, project)
-            studio.save_script(check(script, project.brief, studio.load_film()))
+            studio.save_script(check(script, project.brief, studio.film_length_only()))
         else:
             _queue_plan(
                 settings,
