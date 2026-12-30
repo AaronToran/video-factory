@@ -1,0 +1,194 @@
+# Video factory
+
+An MCP server that makes finished videos, from 5 seconds to 15 minutes, for your own AI. Your AI calls it as a tool. It
+writes the script, draws the characters, animates the shots, records the voices, adds music, sound effects and captions,
+and gives back one MP4 file.
+
+| You want | `mode` | What happens |
+|---|---|---|
+| A new short, story, anime or drama | `original` | Everything is invented from your idea |
+| Voice-over on film clips | `film_commentary` | It studies a film file on this Mac, picks clips, writes the narration and cuts it together |
+| "What if JoJo fought Gojo?" | `fan_crossover` | A new scene with existing characters |
+
+## Set up
+
+You need macOS with [Homebrew](https://brew.sh). On the Mac this was built on, steps 1 and 2 are already done.
+
+1. Install the tools: `brew install uv ffmpeg node`
+2. In this folder:
+
+```bash
+uv sync
+```
+```bash
+npm ci --ignore-scripts --prefix motion
+```
+
+3. Put your keys in the `.env` file in this folder (if there is none, copy `.env.example` to `.env`). Git ignores `.env`.
+4. Check it:
+
+```bash
+uv run video-factory check
+```
+
+To try the whole path for free before adding keys, with placeholder pictures and tones instead of voices:
+
+```bash
+uv run video-factory practice
+```
+
+## Keys
+
+| Key | Used for | Needed? |
+|---|---|---|
+| `OPENROUTER_API_KEY` ([get one](https://openrouter.ai/keys)) | Pictures, standard and premium video, scripts | Yes |
+| `ELEVENLABS_API_KEY` ([get one](https://elevenlabs.io/app/developers)) | Voices, music, sound effects, reading a film's speech | Yes, unless your AI supplies the voice. Without it there is no generated music or sound effects |
+| `OPENRELAY_API_KEY` ([get one](https://openrelay.inc)) | The cheap `draft` video quality | Only for `draft` |
+
+**OpenRelay key permissions.** Create a custom key and give it all three of these. The ready-made templates do not include
+`videos.write`, so a key made from one of them is refused:
+
+- `videos.write`, to order a clip
+- `videos.read`, to follow and download it
+- access to the **Wan 2.2** models
+
+OpenRelay needs credit on the account first; the smallest deposit was $25 when this was written.
+
+**Scripts through Claude Code.** Set `VF_LLM_PROVIDER=claude_code` to write scripts with the `claude` command signed in on
+this Mac instead of paying OpenRouter for them.
+
+## Settings and what they cost
+
+`quality` chooses the video model. Each one can be changed in `.env`.
+
+| `quality` | Picture | Model | Clip price | 45 s | 5 min | 15 min |
+|---|---|---|---|---|---|---|
+| `draft` | 480p, silent clips | Wan 2.2 at OpenRelay | $0.03 per second | about $3 | about $16 | about $50 |
+| `standard` | 720p | Wan 3.0 at OpenRouter | $0.10 per second | about $6 | about $32 | about $97 |
+| `premium` | 1080p | Seedance 2.6 at OpenRouter | about $0.62 per second | about $33 | about $173 | about $520 |
+
+The 45 second and 5 minute prices are the factory's own estimates for two real scripts, with the December 2026 price lists
+and a 15% allowance for retries. The 15 minute column is three times the 5 minute one. The finished file is always 1080p;
+lower qualities are scaled up.
+
+`visuals` changes the price as much as `quality` does:
+
+| `visuals` | What you get | Compared with `mixed` |
+|---|---|---|
+| `mixed` (default) | Mostly animation, with some stills under a moving camera and some code-drawn scenes | |
+| `ai_video` | Every shot animated | about 25% more |
+| `stills` | Pictures with camera moves | far less, about $0.06 for each picture |
+| `motion_graphics` | Animated diagrams, titles and simple cartoons drawn by code | almost nothing |
+
+For a 15 minute film in one go for about $90, use `standard` with `mixed`, and set the limit to $100.
+
+### The spending limit your AI can set
+
+- **One shot:** your AI passes `auto_approve_usd` to `create_video`. If the estimate fits under it, the video is made without
+  asking again. If not, nothing is bought and it reports the price.
+- **Ask first:** leave it out. Your AI gets the script and the price, and calls `render_video` with `approve_usd` after you
+  agree.
+- **Your own ceiling:** `VF_MAX_PROJECT_USD` (120) and `VF_MAX_DAILY_USD` (150) in `.env`. Your AI cannot go above them.
+
+Money is set aside before each purchase, and the render stops when the limit is reached. Writing the script happens before the
+price is known; it costs a few cents, and never more than $3. Some services bill a minimum length or charge for a clip that
+failed, so also set a limit in your OpenRouter, ElevenLabs and OpenRelay accounts.
+
+Finished pieces are kept. After a failure, a cancel or a restart, `render_video` goes on from there and does not buy them again.
+
+## Connect your AI
+
+For an AI on this Mac that starts MCP servers itself:
+
+```json
+{
+  "mcpServers": {
+    "video-factory": {
+      "command": "/opt/homebrew/bin/uv",
+      "args": ["run", "--directory", "/path/to/video-factory", "video-factory", "serve"]
+    }
+  }
+}
+```
+
+For Claude Code:
+
+```bash
+claude mcp add video-factory -- uv run --directory /path/to/video-factory video-factory serve
+```
+
+For an AI that connects to an address: put a random password in `.env` as `VF_HTTP_TOKEN` (make one with
+`openssl rand -hex 24`), run the command below, and give your AI `http://127.0.0.1:8765/mcp` with the header
+`Authorization: Bearer <that password>`. Only programs on this Mac can connect.
+
+```bash
+uv run video-factory serve --http
+```
+
+Making a video takes minutes to hours, so `create_video` and `render_video` return at once and the work goes on in the
+background, even when your AI disconnects. Your AI asks `get_video` how far it is; the answer always includes `next_step`.
+Keep the Mac plugged in with the lid open: it is kept from going to sleep by itself, but closing the lid stops it.
+
+## Your AI's own voice
+
+1. `create_video` with `voice_source: "caller"`.
+2. When the script is ready, `get_voice_script` returns every spoken line with its `line_id`, who says it, how it should
+   sound and about how long it takes.
+3. Your AI records the lines and sends them with `submit_voice`. Each take has a `line_id` and one of `audio_path` (a file on
+   this Mac) or `audio_base64`. Optional settings:
+
+| Setting | What it does |
+|---|---|
+| `start`, `end` | Use only this part of the file, for one recording that holds many lines |
+| `gain_db` | Louder or quieter than the automatic level, from -20 to 20 |
+| `words` | When each word is said, which makes the captions exact. Otherwise they are estimated |
+
+Silence at both ends is removed and the volume is evened out. Shots stretch to fit the speech. When the last line arrives, the
+video starts by itself if `auto_approve_usd` was set. Sending a line again replaces it.
+
+With ElevenLabs voices, `list_voices` finds a `voice_id`, and `voice_settings` takes `stability` and `similarity_boost`. The
+default model, Eleven v4, ignores `style` and `speed`.
+
+## Tools
+
+| Tool | |
+|---|---|
+| `check_setup` | What is ready, what is missing and how to fix it |
+| `create_video` | Start a video from an idea, or from your own finished script |
+| `get_video`, `list_videos` | Progress, price, errors, and the file when it is done |
+| `get_script`, `change_script` | Read the script; change it in plain words or replace it |
+| `get_voice_script`, `submit_voice` | Your AI's own voice |
+| `render_video` | Make it, or continue a stopped one, up to an agreed amount |
+| `look_at_video` | A sheet of frames, so your AI can judge the result |
+| `redo_shot` | Make one shot, the music or a character again |
+| `cancel_video` | Stop |
+| `list_voices`, `list_video_models` | What you can choose from, with prices |
+
+### Examples to say to your AI
+
+- "Make a 60 second vertical anime: a lighthouse keeper befriends a storm. Spend up to $10."
+- "Make a 2 minute what-if: Jotaro against Gojo, time stop against Infinity, battle-anime style, 16:9. Show me the script and price first."
+- "Take /Users/me/Movies/film.mp4 and make a 90 second commentary on why the ending works." A `.srt` file with the same name
+  beside the film is used if there is one. Otherwise ElevenLabs writes down the speech, for $0.20 per hour of film.
+
+Files are in `data/projects/<project_id>/output/`: the video, and `description.txt` with a caption, hashtags and an AI notice.
+
+## Limits
+
+- **Not yet tried with real keys.** Everything was tested with placeholder pictures and sound, and the requests to each service
+  were tested against copies of their documented answers. Start with one short `draft` or `standard` video.
+- Generated shots can still get faces, hands or an outfit wrong. That is what `look_at_video` and `redo_shot` are for.
+- The video services decide what they accept. Some refuse famous characters. A refused picture stops the render with the reason;
+  a refused clip becomes a picture with a camera move, and a warning says so.
+- `lipsync` is experimental. Without it, mouths do not match the words.
+- Copy-protected films (DVD, Blu-ray, streaming downloads) cannot be read, and the factory does not remove protection.
+- **Rights.** Private watching is one thing; posting is another. Crossovers and film clips use other people's work, sites scan for
+  it, and a posted video can be taken down or cost you the channel.
+
+## If something goes wrong
+
+`uv run video-factory check` says what is missing. Logs are `data/worker-plan.log` and `data/worker-render.log`. To run the tests:
+
+```bash
+uv run pytest
+```
