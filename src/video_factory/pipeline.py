@@ -1,0 +1,1113 @@
+"""Runs a project: plan it, price it, then make every piece and edit them together.
+
+Every generated file is named after a hash of what went into it. A finished file is therefore never bought twice:
+a restart, a script change or a redo only makes the pieces whose inputs changed.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import shutil
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import motion, planner
+from .config import MAX_DURATION_SECONDS, Settings
+from .errors import (
+    BudgetError,
+    Cancelled,
+    ConfigError,
+    FactoryError,
+    InputError,
+    MediaError,
+    ModerationError,
+    ProviderError,
+)
+from .media import captions, check, edit, film, shots
+from .models import FPS, SIZES, Brief, CostLine, Estimate, Line, Model, Project, Script, Shot, Word
+from .providers import images, llm, prices, sound, speech, video
+from .store import Store
+from .styles import resolve_style
+
+PLANNING_CAP_USD = 3.0
+LLM_CALL_USD = 0.40
+LINE_GAP = 0.15
+VOICE_TAIL = 0.35
+LIPSYNC_MODEL = "heygen/heygen-video-1"
+RESOLUTION = {"draft": "480p", "standard": "720p", "premium": "1080p"}
+Stage = Callable[[str, float], None]
+
+
+class MotionScene(Model):
+    html: str
+
+
+def digest(*parts: Any) -> str:
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:20]
+
+
+def _publish(tmp: Path, final: Path) -> None:
+    os.replace(tmp, final)
+
+
+@dataclass(frozen=True)
+class VoiceLine:
+    line_id: str
+    shot_id: str
+    line: Line
+    voice_id: str
+    path: Path
+    previous: str
+    following: str
+
+    @property
+    def words_path(self) -> Path:
+        return self.path.with_suffix(".json")
+
+    @property
+    def ready(self) -> bool:
+        return self.path.is_file() and self.words_path.is_file()
+
+
+class Studio:
+    """One project's files, prices and work. `job_id` scopes retry keys to one run."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        project: Project,
+        *,
+        job_id: int = 0,
+        tick: Callable[[], None] = lambda: None,
+    ):
+        self.s = settings
+        self.store = store
+        self.p = project
+        self.job_id = job_id
+        self.stop = threading.Event()
+        self._tick = tick
+        self.dir = store.project_dir(project.id)
+        self.assets = self.dir / "assets"
+        self.assets.mkdir(exist_ok=True)
+        self.size = SIZES[project.brief.aspect]
+        self.mark = "mock" if settings.mock else "real"
+        self._motion_lock = threading.Lock()
+        self._warn_lock = threading.Lock()
+
+    def tick(self) -> None:
+        if self.stop.is_set():
+            raise Cancelled("Cancelled.")
+        self._tick()
+
+    def warn(self, text: str) -> None:
+        with self._warn_lock:
+            self.p = self.store.update(
+                self.p.id, lambda p: p.warnings.append(text) if text not in p.warnings else None
+            )
+
+    @property
+    def script(self) -> Script:
+        if self.p.script is None:
+            raise InputError("This project has no script yet.")
+        return self.p.script
+
+    @property
+    def brief(self) -> Brief:
+        return self.p.brief
+
+    # --- spending -----------------------------------------------------------------------------------
+    def buy(self, item: str, usd: float, make: Callable[[], Any], *, cap: float | None = None) -> Any:
+        """Reserve the money, do the work, record what it cost. Free in mock mode."""
+        if self.s.mock or usd <= 0:
+            return make()
+        limit = cap if cap is not None else (self.p.approved_usd or 0.0)
+        ref = self.store.reserve(self.p.id, item, usd, project_cap=limit, daily_cap=self.s.max_daily_usd)
+        try:
+            result = make()
+        except ModerationError:
+            self.store.release(ref)
+            raise
+        except ProviderError as e:
+            # A clear refusal (4xx) costs nothing. If it is unclear whether we were charged, count it as spent.
+            if e.status and 400 <= e.status < 500:
+                self.store.release(ref)
+            else:
+                self.store.settle(ref)
+            raise
+        except (ConfigError, InputError):
+            self.store.release(ref)
+            raise
+        except BaseException:
+            self.store.settle(ref)
+            raise
+        self.store.settle(
+            ref, float(result) if isinstance(result, (int, float)) and not isinstance(result, bool) else None
+        )
+        return result
+
+    def ask(
+        self, system: str, user: str, model: type, pictures: list[Path], *, cap: float | None = None
+    ) -> Any:
+        spent: list[float] = []
+        answer: list[Any] = []
+
+        def call() -> float | None:
+            answer.append(
+                llm.complete_json(
+                    self.s, system, user, model, images=pictures, tick=self.tick, on_cost=spent.append
+                )
+            )
+            return sum(spent) if spent else None
+
+        self.buy(
+            "script writing", LLM_CALL_USD if self.s.llm_provider == "openrouter" else 0.0, call, cap=cap
+        )
+        return answer[0]
+
+    # --- models ---------------------------------------------------------------------------------------
+    def video_model(self) -> video.VideoModel:
+        return video.get_model(self.s, self.p.video_model)
+
+    def max_ai_seconds(self) -> float:
+        if self.brief.visuals in ("stills", "motion_graphics"):
+            return 10.0
+        return float(min(15, max(self.video_model().durations or [10])))
+
+    # --- planning -------------------------------------------------------------------------------------
+    def load_film(self) -> planner.Film | None:
+        if self.brief.mode != "film_commentary":
+            return None
+        source = Path(self.brief.source_media or "")
+        info = film.check_source(source)
+        stat = source.stat()
+        key = digest("film", str(source), stat.st_size, stat.st_mtime_ns, self.s.stt_model, self.mark)
+        cache = self.assets / f"film-{key}.json"
+        sheets = [self.assets / f"film-{key}-{i}.jpg" for i in range(3)]
+        if not cache.is_file():
+            scenes = [(s.start, s.end) for s in film.find_scenes(source, self.tick)]
+            words = film.read_subtitles(source)
+            if not words and info.has_audio:
+                words = self._transcribe(source, info.duration, key)
+            tmp = cache.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"scenes": scenes, "words": [w.model_dump() for w in words]}))
+            _publish(tmp, cache)
+        data = json.loads(cache.read_text())
+        if not all(s.is_file() for s in sheets):
+            frames_dir = self.assets / f"frames-{key}"
+            frames_dir.mkdir(exist_ok=True)
+            times = [info.duration * (i + 0.5) / 72 for i in range(72)]
+            frames = shots.sample_frames(source, times, frames_dir, self.tick)
+            for i, sheet in enumerate(sheets):
+                chunk = list(zip(frames, times, strict=True))[i * 24 : (i + 1) * 24]
+                shots.contact_sheet([(f, f"{t:.1f}s") for f, t in chunk], sheet, columns=4)
+            shutil.rmtree(frames_dir, ignore_errors=True)
+        return planner.Film(
+            info.duration, [tuple(x) for x in data["scenes"]], [Word(**w) for w in data["words"]], sheets
+        )
+
+    def _transcribe(self, source: Path, seconds: float, key: str) -> list[Word]:
+        if not self.s.mock and not self.s.elevenlabs_api_key:
+            self.warn(
+                "The film has no subtitle file next to it and there is no ElevenLabs key to transcribe it, so scenes were chosen from pictures only."
+            )
+            return []
+        audio = self.assets / f"film-{key}.mp3"
+        if not audio.is_file():
+            film.extract_audio(source, audio, self.tick)
+        result: list[list[Word]] = []
+        self.buy(
+            "film transcript",
+            prices.stt_cost(seconds),
+            lambda: result.append(speech.transcribe(self.s, audio, self.tick)),
+            cap=self._planning_cap(),
+        )
+        return result[0]
+
+    def _planning_cap(self) -> float:
+        return max(
+            self.p.approved_usd or 0.0, min(PLANNING_CAP_USD + self._planning_base, self.s.max_project_usd)
+        )
+
+    _planning_base = 0.0
+
+    def voices(self) -> dict[str, str]:
+        if self.s.mock or not self.s.elevenlabs_api_key or self.brief.voice_source == "caller":
+            return {}
+        try:
+            return {v["voice_id"]: v["description"] for v in speech.list_voices(self.s, "")[:40]}
+        except ProviderError as e:
+            self.warn(
+                f"Could not read your ElevenLabs voices, so every character uses the default voice: {e}"
+            )
+            return {}
+
+    def plan(self, instructions: str | None, stage: Stage) -> None:
+        self._planning_base = self.store.spent(self.p.id)
+        stage("Studying the film" if self.brief.source_media else "Writing the script", 0.1)
+        footage = self.load_film()
+        stage("Writing the script", 0.4)
+
+        def ask(system: str, user: str, model: type, pictures: list[Path]) -> Any:
+            return self.ask(system, user, model, pictures, cap=self._planning_cap())
+
+        if instructions:
+            script = planner.revise_script(
+                self.script,
+                instructions,
+                self.brief,
+                max_ai=self.max_ai_seconds(),
+                film=footage,
+                voices=self.voices(),
+                ask=ask,
+            )
+        else:
+            script = planner.write_script(
+                self.brief,
+                max_ai=self.max_ai_seconds(),
+                film=footage,
+                voices=self.voices(),
+                ask=ask,
+                tick=self.tick,
+            )
+        self.save_script(script)
+
+    def save_script(self, script: Script) -> None:
+        def change(p: Project) -> None:
+            p.script = script
+            p.status = "awaiting_approval"
+            p.error = ""
+
+        self.p = self.store.update(self.p.id, change)
+        estimate = self.estimate()
+        self.p = self.store.update(self.p.id, lambda p: setattr(p, "estimate", estimate))
+
+    # --- what goes into each piece --------------------------------------------------------------------
+    def look(self) -> str:
+        return self.script.style or resolve_style(self.brief.style)
+
+    def voice_lines(self) -> list[VoiceLine]:
+        cast = {c.id: c for c in self.script.characters}
+        flat = [(shot, i, line) for shot in self.script.shots for i, line in enumerate(shot.lines, 1)]
+        out = []
+        for n, (shot, i, line) in enumerate(flat):
+            voice = (
+                (cast[line.speaker].voice_id if line.speaker in cast else self.brief.voice_id)
+                or self.brief.voice_id
+                or self.s.default_voice_id
+            )
+            line_id = f"{shot.id}-{i}"
+            if self.brief.voice_source == "caller":
+                key = digest("caller", line_id, line.speaker, line.text)
+            else:
+                settings = self.brief.voice_settings.model_dump()
+                key = digest(
+                    "tts",
+                    line.text,
+                    line.direction,
+                    voice,
+                    settings,
+                    self.s.tts_model,
+                    self.brief.language,
+                    self.p.takes.get(line_id, 1),
+                    self.mark,
+                )
+            out.append(
+                VoiceLine(
+                    line_id,
+                    shot.id,
+                    line,
+                    voice,
+                    self.assets / f"voice-{key}.wav",
+                    flat[n - 1][2].text if n else "",
+                    flat[n + 1][2].text if n + 1 < len(flat) else "",
+                )
+            )
+        return out
+
+    def shot_seconds(self) -> dict[str, float]:
+        """Final length of every shot: long enough for its speech, and close to the planned total."""
+        by_shot: dict[str, list[VoiceLine]] = {}
+        for v in self.voice_lines():
+            by_shot.setdefault(v.shot_id, []).append(v)
+        need: dict[str, float] = {}
+        for shot in self.script.shots:
+            lines = by_shot.get(shot.id, [])
+            if lines and all(v.ready for v in lines):
+                need[shot.id] = (
+                    sum(self._voice_length(v) for v in lines) + LINE_GAP * (len(lines) - 1) + VOICE_TAIL
+                )
+            else:
+                need[shot.id] = planner.speech_seconds(shot.lines)
+        want = {s.id: max(s.duration, need[s.id]) for s in self.script.shots}
+        planned = self.script.planned_seconds
+        extra = sum(want.values()) - planned
+        slack = {
+            s.id: max(0.0, want[s.id] - max(need[s.id], min(s.duration, 1.5))) for s in self.script.shots
+        }
+        if extra > 0.05 and (room := sum(slack.values())) > 0:
+            share = min(1.0, extra / room)
+            want = {k: v - slack[k] * share for k, v in want.items()}
+        frames = {k: math.ceil(v * FPS - 1e-6) for k, v in want.items()}
+        total = sum(frames.values()) / FPS
+        if total > MAX_DURATION_SECONDS + len(frames) / FPS:
+            raise InputError(
+                f"With the recorded speech the video is {total / 60:.1f} minutes, over the 15 minute limit. Shorten some lines."
+            )
+        return {k: v / FPS for k, v in frames.items()}
+
+    def _voice_length(self, v: VoiceLine) -> float:
+        return float(json.loads(v.words_path.read_text())["seconds"])
+
+    def sheet_path(self, cid: str) -> Path:
+        c = next(c for c in self.script.characters if c.id == cid)
+        refs = [(r, Path(r).stat().st_mtime_ns if Path(r).is_file() else 0) for r in c.reference_images]
+        return (
+            self.assets
+            / f"character-{digest('sheet', c.name, c.look, refs, self.look(), self.s.image_model, self.p.takes.get(f'character:{cid}', 1), self.mark)}.png"
+        )
+
+    def picture_path(self, shot: Shot) -> Path:
+        sheets = [self.sheet_path(c).name for c in shot.characters]
+        return (
+            self.assets
+            / f"picture-{digest('pic', shot.prompt, sheets, self.look(), self.brief.aspect, self.s.image_model, self.p.takes.get(shot.id, 1), self.mark)}.png"
+        )
+
+    def use_lipsync(self, shot: Shot) -> bool:
+        speakers = {line.speaker for line in shot.lines}
+        return (
+            self.brief.lipsync
+            and shot.visual == "ai_video"
+            and len(speakers) == 1
+            and "narrator" not in speakers
+            and speakers == set(shot.characters)
+        )
+
+    def clip_plan(self, shot: Shot, seconds: float) -> tuple[video.VideoModel, list[int]]:
+        """Which model makes this shot, and the length of each clip it needs."""
+        model = video.get_model(self.s, LIPSYNC_MODEL) if self.use_lipsync(shot) else self.video_model()
+        longest = max(model.durations or [10])
+        count = max(1, math.ceil(seconds / (longest * 1.1) - 1e-6))
+        return model, [video.pick_duration(model, seconds / count)] * count
+
+    def resolution_for(self, model: video.VideoModel) -> str:
+        wanted = self.p.resolution
+        have = model.resolutions or [wanted]
+        if wanted in have:
+            return wanted
+        order = ["360p", "480p", "720p", "768p", "1080p", "1K", "2K", "4K"]
+        above = [r for r in order if r in have and order.index(r) >= order.index(wanted)]
+        return above[0] if above else [r for r in order if r in have][-1]
+
+    def _chain(self) -> list[list[Shot]]:
+        """Shots grouped so that a shot continuing the one before is made after it."""
+        groups: list[list[Shot]] = []
+        for shot in self.script.shots:
+            before = groups[-1][-1] if groups else None
+            if (
+                before
+                and shot.visual == "ai_video"
+                and shot.continue_from_previous
+                and before.visual in ("ai_video", "source_clip")
+            ):
+                groups[-1].append(shot)
+            else:
+                groups.append([shot])
+        return groups
+
+    def raw_paths(self, seconds: dict[str, float]) -> dict[str, Path]:
+        """The finished, normalised picture for every shot."""
+        paths: dict[str, Path] = {}
+        voices: dict[str, list[str]] = {}
+        for v in self.voice_lines():
+            voices.setdefault(v.shot_id, []).append(v.path.name)
+        for group in self._chain():
+            previous = ""
+            for shot in group:
+                length, take = seconds[shot.id], self.p.takes.get(shot.id, 1)
+                if shot.visual == "source_clip":
+                    src = Path(self.brief.source_media or "")
+                    key = digest(
+                        "clip",
+                        str(src),
+                        src.stat().st_mtime_ns if src.is_file() else 0,
+                        shot.source_start,
+                        length,
+                        self.size,
+                    )
+                elif shot.visual == "motion_graphics":
+                    key = digest(
+                        "motion",
+                        shot.prompt,
+                        shot.motion,
+                        shot.on_screen_text,
+                        self.look(),
+                        length,
+                        self.size,
+                        take,
+                        self.mark,
+                    )
+                elif shot.visual == "still":
+                    key = digest("still", self.picture_path(shot).name, shot.motion, length, self.size)
+                else:
+                    model, clips = self.clip_plan(shot, length)
+                    spoken = voices.get(shot.id, []) if self.use_lipsync(shot) else []
+                    key = digest(
+                        "ai",
+                        self.picture_path(shot).name,
+                        previous,
+                        shot.motion,
+                        model.id,
+                        self.resolution_for(model),
+                        clips,
+                        length,
+                        spoken,
+                        self.native_audio(model, shot),
+                        take,
+                        self.mark,
+                    )
+                paths[shot.id] = self.assets / f"shot-{key}.mov"
+                previous = paths[shot.id].name
+        return paths
+
+    def native_audio(self, model: video.VideoModel, shot: Shot) -> bool:
+        """Let the video model make its own sound only when nothing better is available."""
+        return bool(model.audio and shot.sfx and not shot.lines and not self.has_sound_service())
+
+    def has_sound_service(self) -> bool:
+        return self.s.mock or bool(self.s.elevenlabs_api_key)
+
+    def sfx_path(self, shot: Shot, seconds: float) -> Path:
+        return (
+            self.assets
+            / f"sfx-{digest('sfx', shot.sfx, round(min(seconds, 22)), self.s.sfx_model, self.p.takes.get(shot.id, 1), self.mark)}.mp3"
+        )
+
+    def music_path(self, total: float) -> Path:
+        return (
+            self.assets
+            / f"music-{digest('music', self.script.music, self._music_seconds(total), self.s.music_model, self.p.takes.get('music', 1), self.mark)}.mp3"
+        )
+
+    @staticmethod
+    def _music_seconds(total: float) -> int:
+        return int(min(600, max(10, math.ceil(total / 15) * 15)))
+
+    # --- prices -----------------------------------------------------------------------------------------
+    def estimate(self) -> Estimate:
+        """Price of the pieces that do not exist yet."""
+        seconds = self.shot_seconds()
+        raw = self.raw_paths(seconds)
+        total = sum(seconds.values())
+        lines: list[CostLine] = []
+        notes: list[str] = []
+
+        chars = sum(len(v.line.text) for v in self.voice_lines() if not v.ready)
+        if chars and self.brief.voice_source == "elevenlabs":
+            lines.append(CostLine(item="Voice", usd=prices.tts_cost(chars), detail=f"{chars} characters"))
+
+        todo = [s for s in self.script.shots if not raw[s.id].is_file()]
+        sheets = {self.sheet_path(c) for s in todo if s.visual in ("ai_video", "still") for c in s.characters}
+        firsts = {g[0].id for g in self._chain()}
+        pictures = {
+            self.picture_path(s)
+            for s in todo
+            if s.visual == "still" or (s.visual == "ai_video" and s.id in firsts)
+        }
+        count = sum(not p.is_file() for p in sheets | pictures)
+        if count:
+            lines.append(
+                CostLine(item="Pictures", usd=count * prices.image_cost(self.s), detail=f"{count} pictures")
+            )
+
+        clip_usd, clip_seconds, clip_count = 0.0, 0, 0
+        for shot in todo:
+            if shot.visual != "ai_video":
+                continue
+            model, clips = self.clip_plan(shot, seconds[shot.id])
+            for length in clips:
+                clip_usd += self.clip_price(model, length, shot)
+                clip_seconds += length
+                clip_count += 1
+        if clip_count:
+            lines.append(
+                CostLine(
+                    item="Video",
+                    usd=clip_usd,
+                    detail=f"{clip_count} clips, {clip_seconds} s, {self.p.video_model} at {self.p.resolution}",
+                )
+            )
+        graphics = sum(s.visual == "motion_graphics" for s in todo)
+        if graphics and self.s.llm_provider == "openrouter":
+            lines.append(
+                CostLine(
+                    item="Code-drawn scenes",
+                    usd=graphics * 0.12,
+                    detail=f"{graphics} scenes written by the script model",
+                )
+            )
+        if self.has_sound_service():
+            sfx = [s for s in self.script.shots if s.sfx and not self.sfx_path(s, seconds[s.id]).is_file()]
+            if sfx:
+                lines.append(
+                    CostLine(
+                        item="Sound effects",
+                        usd=sum(prices.sfx_cost(min(22, seconds[s.id])) for s in sfx),
+                        detail=f"{len(sfx)} sounds",
+                    )
+                )
+            if self.script.music and not self.brief.music_file and not self.music_path(total).is_file():
+                lines.append(
+                    CostLine(
+                        item="Music",
+                        usd=prices.music_cost(self._music_seconds(total)),
+                        detail=f"{self._music_seconds(total)} s",
+                    )
+                )
+        elif self.script.music and not self.brief.music_file:
+            notes.append("No ElevenLabs key: there will be no music. Pass music_file to use your own.")
+        if self.s.mock:
+            notes.append("Practice mode (VF_MOCK=1): nothing is bought and the pictures are placeholders.")
+            for line in lines:
+                line.usd = 0.0
+        subtotal = sum(x.usd for x in lines)
+        if subtotal:
+            lines.append(
+                CostLine(
+                    item="Allowance for retries and longer speech",
+                    usd=round(subtotal * 0.15, 2),
+                    detail="15%",
+                )
+            )
+        for line in lines:
+            line.usd = round(line.usd, 2)
+        return Estimate(lines=lines, total_usd=round(sum(x.usd for x in lines), 2), notes=notes)
+
+    def clip_price(self, model: video.VideoModel, length: int, shot: Shot) -> float:
+        return video.price(
+            model,
+            length,
+            self.resolution_for(model),
+            self.brief.aspect,
+            audio=self.native_audio(model, shot),
+            image_refs=1,
+        )
+
+    # --- making the pieces ----------------------------------------------------------------------------------
+    def missing_voice(self) -> list[VoiceLine]:
+        return [v for v in self.voice_lines() if not v.ready] if self.brief.voice_source == "caller" else []
+
+    def accept_voice(
+        self,
+        line_id: str,
+        src: Path,
+        *,
+        start: float | None,
+        end: float | None,
+        gain_db: float,
+        words: list[Word] | None,
+    ) -> float:
+        """Store audio recorded by the calling AI for one line."""
+        target = next((v for v in self.voice_lines() if v.line_id == line_id), None)
+        if target is None:
+            raise InputError(f"There is no line {line_id!r}. Call get_voice_script for the current list.")
+        tmp = target.path.with_name(f"tmp-{threading.get_ident()}-{target.path.name}")
+        try:
+            seconds = shots.clean_voice(src, tmp, start=start, end=end, gain_db=gain_db, tick=self.tick)
+            timing = words or speech.estimate_words(target.line.text, seconds)
+            if any(w.start < 0 or w.end < w.start or w.start > seconds + 0.5 for w in timing):
+                raise InputError(f"The word timings for {line_id} do not fit its {seconds:.1f} s of audio.")
+            self._save_words(target, timing, seconds)
+            _publish(tmp, target.path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return seconds
+
+    @staticmethod
+    def _save_words(v: VoiceLine, words: list[Word], seconds: float) -> None:
+        tmp = v.words_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"seconds": seconds, "words": [w.model_dump() for w in words]}))
+        _publish(tmp, v.words_path)
+
+    def make_voice(self, v: VoiceLine) -> None:
+        if v.ready:
+            return
+        raw = v.path.with_name(f"raw-{v.path.stem}.mp3")
+        words: list[Word] = []
+
+        def call() -> None:
+            words.extend(
+                speech.speak(
+                    self.s,
+                    v.line.text,
+                    v.voice_id,
+                    raw,
+                    direction=v.line.direction,
+                    voice_settings=self.brief.voice_settings,
+                    previous=v.previous,
+                    following=v.following,
+                    language=self.brief.language,
+                    tick=self.tick,
+                )
+            )
+
+        self.buy(f"voice for {v.line_id}", prices.tts_cost(len(v.line.text)), call)
+        seconds = shots.join_audio([(raw, 0.0)], v.path.with_suffix(".part.wav"), self.tick)
+        self._save_words(v, words or speech.estimate_words(v.line.text, seconds), seconds)
+        _publish(v.path.with_suffix(".part.wav"), v.path)
+        raw.unlink(missing_ok=True)
+
+    def make_image(self, out: Path, prompt: str, references: list[Path], label: str, aspect: str) -> None:
+        if out.is_file():
+            return
+        tmp = out.with_name(f"tmp-{out.name}")
+        self.buy(
+            label,
+            prices.image_cost(self.s),
+            lambda: images.generate_image(
+                self.s, prompt, tmp, aspect=aspect, references=references, tick=self.tick
+            ),
+        )
+        _publish(tmp, out)
+
+    def make_sheet(self, cid: str) -> None:
+        c = next(c for c in self.script.characters if c.id == cid)
+        refs = [Path(r) for r in c.reference_images]
+        prompt = (
+            f"Character model sheet. One character, {c.name}, shown three times side by side on a plain light grey background: "
+            f"full body front view, full body three-quarter view, and a head-and-shoulders close-up with a neutral expression. "
+            f"Same person, same outfit, same proportions in all three. Appearance: {c.look}. Art style: {self.look()}. "
+            "Even lighting. No text, no labels, no props that are not described."
+            + (" Match the person or character in the supplied reference images exactly." if refs else "")
+        )
+        self.make_image(self.sheet_path(cid), prompt, refs, f"character sheet for {c.name}", "16:9")
+
+    def make_picture(self, shot: Shot) -> Path:
+        out = self.picture_path(shot)
+        cast = [c for c in self.script.characters if c.id in shot.characters]
+        who = " ".join(
+            f"Reference image {i} is the model sheet of {c.name}: {c.look}. Keep the face, hair, outfit and colours identical."
+            for i, c in enumerate(cast, 1)
+        )
+        prompt = (
+            f"One single film frame, {self.brief.aspect}. {shot.prompt}\nArt style: {self.look()}.\n{who}\n"
+            "Full-bleed picture. Not a model sheet, not a collage, no panels, no borders, no text, no watermark."
+        )
+        self.make_image(
+            out, prompt, [self.sheet_path(c.id) for c in cast], f"picture for {shot.id}", self.brief.aspect
+        )
+        return out
+
+    def make_clip(
+        self,
+        shot: Shot,
+        index: int,
+        model: video.VideoModel,
+        length: int,
+        first: Path,
+        voice: Path | None,
+        out: Path,
+    ) -> None:
+        """Buy one generated clip, re-joining a job that was already running when the worker stopped."""
+        if out.is_file():
+            return
+        tmp = out.with_name(f"tmp-{out.name}")
+        memory = out.stem
+        request = video.VideoRequest(
+            model=model.id,
+            prompt=f"{shot.prompt}\nMovement: {shot.motion or 'subtle natural movement, slow push in'}\nStyle: {self.look()}",
+            seconds=length,
+            resolution=self.resolution_for(model),
+            aspect=self.brief.aspect,
+            first_frame=first,
+            generate_audio=self.native_audio(model, shot),
+            audio=voice,
+        )
+        usd = self.clip_price(model, length, shot)
+        for attempt in range(3):
+            self.tick()
+            known = self.store.remote(memory)
+            if known:
+                job, ref = video.RemoteJob.from_json(known["body"]), known["spend_id"]
+            else:
+                ref = (
+                    0
+                    if self.s.mock
+                    else self.store.reserve(
+                        self.p.id,
+                        f"clip {shot.id}",
+                        usd,
+                        project_cap=self.p.approved_usd or 0.0,
+                        daily_cap=self.s.max_daily_usd,
+                    )
+                )
+                try:
+                    job = video.submit(self.s, request, digest(memory, self.job_id, attempt))
+                except FactoryError as e:
+                    if (
+                        isinstance(e, ModerationError)
+                        or not isinstance(e, ProviderError)
+                        or (e.status and 400 <= e.status < 500)
+                    ):
+                        self.store.release(ref)
+                    raise
+                self.store.remember_remote(memory, self.p.id, ref, job.to_json())
+            try:
+                cost = video.wait(self.s, job, tmp, self.tick)
+            except ProviderError as e:
+                self.store.forget_remote(memory)
+                self.store.release(ref)  # services bill only clips that complete
+                if isinstance(e, ModerationError) or not e.retryable or attempt == 2:
+                    raise
+                continue
+            self.store.settle(ref, cost)
+            self.store.forget_remote(memory)
+            _publish(tmp, out)
+            return
+
+    def make_ai_video(
+        self, shot: Shot, seconds: float, voice: Path | None, previous: Path | None, out: Path
+    ) -> None:
+        model, clips = self.clip_plan(shot, seconds)
+        if previous is not None:
+            first = out.with_name(f"first-{out.stem}.png")
+            shots.last_frame(previous, first)
+        else:
+            first = self.make_picture(shot)
+        lipsync = voice if self.use_lipsync(shot) else None
+        parts: list[Path] = []
+        try:
+            for i, length in enumerate(clips):
+                clip = self.assets / f"clip-{out.stem}-{i}.mp4"
+                self.make_clip(shot, i, model, length, first, lipsync if i == 0 else None, clip)
+                part = self.assets / f"part-{out.stem}-{i}.mov"
+                frames = round(seconds * FPS * (i + 1) / len(clips)) - round(seconds * FPS * i / len(clips))
+                shots.normalise(
+                    clip,
+                    part,
+                    size=self.size,
+                    seconds=frames / FPS,
+                    tick=self.tick,
+                    keep_audio=self.native_audio(model, shot),
+                    fit="crop",
+                )
+                parts.append(part)
+                if i + 1 < len(clips):
+                    first = self.assets / f"last-{out.stem}-{i}.png"
+                    shots.last_frame(part, first)
+        except ProviderError as e:
+            if previous is not None or not first.is_file() or parts:
+                raise
+            # The picture is already paid for: animate it with a camera move instead of losing the whole video.
+            self.warn(f"Shot {shot.id} is a moving still because the video service did not make it: {e}")
+            shots.still(first, out, size=self.size, seconds=seconds, move="in", tick=self.tick)
+            return
+        if len(parts) == 1:
+            _publish(parts[0], out)
+        else:
+            shots.join(parts, out, self.tick)
+            for part in parts:
+                part.unlink(missing_ok=True)
+
+    def make_motion(self, shot: Shot, seconds: float, out: Path) -> None:
+        width, height = self.size
+        user = (
+            f"Frame: {width}x{height}. Length: {seconds:.3f} seconds.\nScene: {shot.prompt}\nMovement: {shot.motion}\n"
+            f"Words to show: {shot.on_screen_text or 'none'}\nStyle: {self.look()}"
+        )
+        problem = ""
+        for _ in range(3):
+            self.tick()
+            scene = self.ask(motion.MOTION_GUIDE, user + problem, MotionScene, [])
+            faults = motion.check_html(scene.html)
+            if not faults:
+                try:
+                    with self._motion_lock:  # one browser at a time: this Mac has 16 GB
+                        motion.render(scene.html, out, size=self.size, seconds=seconds, tick=self.tick)
+                    return
+                except MediaError as e:
+                    faults = [str(e)]
+            problem = (
+                "\n\nYour last attempt failed. Fix these problems and return the whole scene again:\n- "
+                + "\n- ".join(faults)
+            )
+        raise MediaError(
+            f"Shot {shot.id}: the code-drawn scene did not work after 3 tries. {'; '.join(faults)[:400]}"
+        )
+
+    def make_shot(
+        self, shot: Shot, seconds: float, voice: Path | None, previous: Path | None, out: Path
+    ) -> None:
+        if out.is_file():
+            return
+        self.tick()
+        if shot.visual == "source_clip":
+            fit = "blur" if self.brief.aspect != "16:9" else "crop"
+            shots.normalise(
+                Path(self.brief.source_media or ""),
+                out,
+                size=self.size,
+                seconds=seconds,
+                start=shot.source_start or 0.0,
+                tick=self.tick,
+                keep_audio=True,
+                fit=fit,
+            )
+        elif shot.visual == "motion_graphics":
+            self.make_motion(shot, seconds, out)
+        elif shot.visual == "still":
+            shots.still(
+                self.make_picture(shot),
+                out,
+                size=self.size,
+                seconds=seconds,
+                move=_move(shot),
+                tick=self.tick,
+            )
+        else:
+            self.make_ai_video(shot, seconds, voice, previous, out)
+
+    def _parallel(
+        self, jobs: list[tuple[str, Callable[[], None]]], done: Callable[[int, int], None]
+    ) -> dict[str, FactoryError]:
+        """Run jobs side by side. One failed piece does not waste the others; running out of money stops everything."""
+        failed: dict[str, FactoryError] = {}
+        fatal: BaseException | None = None
+        with ThreadPoolExecutor(self.s.concurrency) as pool:
+            futures = {pool.submit(fn): name for name, fn in jobs}
+            for n, future in enumerate(as_completed(futures), 1):
+                error = future.exception()
+                if isinstance(error, Cancelled) or future.cancelled():
+                    fatal = fatal or error
+                elif isinstance(error, (BudgetError, ConfigError)) or (
+                    error and not isinstance(error, FactoryError)
+                ):
+                    fatal = error if fatal is None or isinstance(fatal, Cancelled) else fatal
+                elif error:
+                    failed[futures[future]] = error
+                if fatal:
+                    self.stop.set()
+                    for other in futures:
+                        other.cancel()
+                done(n, len(jobs))
+        if fatal:
+            raise fatal
+        return failed
+
+    def render(self, stage: Stage) -> None:
+        if missing := self.missing_voice():
+            raise InputError(
+                f"{len(missing)} spoken lines still need audio from your AI, starting with {missing[0].line_id}. Send them with submit_voice."
+            )
+        self.p = self.store.update(self.p.id, lambda p: p.warnings.clear())
+        script = self.script
+
+        stage("Recording voices", 0.02)
+        lines = self.voice_lines()
+        self._raise(
+            self._parallel(
+                [(v.line_id, lambda v=v: self.make_voice(v)) for v in lines],
+                lambda n, t: stage("Recording voices", 0.02 + 0.06 * n / t),
+            )
+        )
+
+        seconds = self.shot_seconds()
+        starts, total = {}, 0.0
+        for shot in script.shots:
+            starts[shot.id] = total
+            total += seconds[shot.id]
+        voices, words = self._shot_voices(lines, starts)
+        raw = self.raw_paths(seconds)
+
+        todo = [s for s in script.shots if not raw[s.id].is_file()]
+        cast = {c for s in todo if s.visual in ("ai_video", "still") for c in s.characters}
+        stage("Designing characters", 0.08)
+        self._raise(
+            self._parallel(
+                [(f"character {c}", lambda c=c: self.make_sheet(c)) for c in sorted(cast)],
+                lambda n, t: stage("Designing characters", 0.08 + 0.04 * n / t),
+            )
+        )
+
+        def run_chain(group: list[Shot]) -> None:
+            previous: Path | None = None
+            for shot in group:
+                self.make_shot(shot, seconds[shot.id], voices.get(shot.id), previous, raw[shot.id])
+                previous = raw[shot.id]
+
+        def run_sfx(shot: Shot) -> None:
+            out = self.sfx_path(shot, seconds[shot.id])
+            if out.is_file():
+                return
+            length, tmp = min(22.0, max(0.5, seconds[shot.id])), out.with_name(f"tmp-{out.name}")
+            try:
+                self.buy(
+                    f"sound for {shot.id}",
+                    prices.sfx_cost(length),
+                    lambda: sound.sound_effect(self.s, shot.sfx, length, tmp, self.tick),
+                )
+                _publish(tmp, out)
+            except ProviderError as e:
+                self.warn(f"No sound effect on {shot.id}: {e}")
+
+        jobs = [(g[0].id, lambda g=g: run_chain(g)) for g in self._chain()]
+        if self.has_sound_service():
+            jobs += [(f"sound {s.id}", lambda s=s: run_sfx(s)) for s in script.shots if s.sfx]
+        music = self._music_job(total, jobs)
+        stage("Making the shots", 0.12)
+        self._raise(
+            self._parallel(
+                jobs, lambda n, t: stage(f"Making the shots ({n} of {t} pieces)", 0.12 + 0.73 * n / t)
+            )
+        )
+
+        stage("Editing", 0.86)
+        out_dir = self.dir / "output"
+        out_dir.mkdir(exist_ok=True)
+        ass = None
+        titles = [
+            (starts[s.id], starts[s.id] + min(seconds[s.id], 4.0), s.on_screen_text)
+            for s in script.shots
+            if s.on_screen_text and s.visual != "motion_graphics"
+        ]
+        shown = words if self.brief.captions else []
+        if shown or titles:
+            ass = self.assets / "captions.ass"
+            captions.write_ass(shown, ass, size=self.size, titles=titles)
+        cut = [
+            edit.EditShot(
+                video=raw[s.id],
+                seconds=seconds[s.id],
+                voice=voices.get(s.id),
+                sfx=p
+                if s.sfx and self.has_sound_service() and (p := self.sfx_path(s, seconds[s.id])).is_file()
+                else None,
+                keep_audio=s.visual == "source_clip"
+                or (s.visual == "ai_video" and self.native_audio(self.clip_plan(s, seconds[s.id])[0], s)),
+                fade=s.transition == "fade",
+            )
+            for s in script.shots
+        ]
+        final = out_dir / f"{self.p.id}.mp4"
+        length = edit.assemble(
+            cut,
+            final,
+            size=self.size,
+            music=music if music and music.is_file() else None,
+            ass=ass,
+            tick=self.tick,
+            on_progress=lambda x: stage("Editing", 0.86 + 0.12 * x),
+        )
+        for problem in check.inspect(
+            final, total, self.size, expect_audio=bool(voices or (music and music.is_file()))
+        ):
+            self.warn(f"Check this: {problem}")
+        (out_dir / "description.txt").write_text(self.description(), encoding="utf-8")
+
+        def finish(p: Project) -> None:
+            p.status, p.output, p.output_seconds, p.error = "done", str(final), round(length, 2), ""
+
+        self.p = self.store.update(self.p.id, finish)
+
+    def _music_job(self, total: float, jobs: list) -> Path | None:
+        if self.brief.music_file:
+            path = Path(self.brief.music_file)
+            if not path.is_file():
+                raise InputError(f"The music file {path} does not exist.")
+            return path
+        if not self.script.music or not self.has_sound_service():
+            return None
+        out = self.music_path(total)
+
+        def make() -> None:
+            if out.is_file():
+                return
+            length, tmp = self._music_seconds(total), out.with_name(f"tmp-{out.name}")
+            try:
+                self.buy(
+                    "music",
+                    prices.music_cost(length),
+                    lambda: sound.music(self.s, self.script.music, length, tmp, self.tick),
+                )
+                _publish(tmp, out)
+            except ProviderError as e:
+                self.warn(f"The video has no music: {e}")
+
+        jobs.append(("music", make))
+        return out
+
+    def _shot_voices(
+        self, lines: list[VoiceLine], starts: dict[str, float]
+    ) -> tuple[dict[str, Path], list[Word]]:
+        """Join each shot's lines into one track, and place every word on the film's clock."""
+        voices: dict[str, Path] = {}
+        words: list[Word] = []
+        grouped: dict[str, list[VoiceLine]] = {}
+        for v in lines:
+            grouped.setdefault(v.shot_id, []).append(v)
+        for shot_id, group in grouped.items():
+            at, parts = 0.0, []
+            for v in group:
+                data = json.loads(v.words_path.read_text())
+                parts.append((v.path, at))
+                offset = starts[shot_id] + at
+                words += [
+                    Word(text=w["text"], start=w["start"] + offset, end=w["end"] + offset)
+                    for w in data["words"]
+                ]
+                at += data["seconds"] + LINE_GAP
+            if len(parts) == 1:
+                voices[shot_id] = parts[0][0]
+                continue
+            out = self.assets / f"speech-{digest([p.name for p, _ in parts])}.wav"
+            if not out.is_file():
+                tmp = out.with_name(f"tmp-{out.name}")
+                shots.join_audio(parts, tmp, self.tick)
+                _publish(tmp, out)
+            voices[shot_id] = out
+        return voices, words
+
+    @staticmethod
+    def _raise(failed: dict[str, FactoryError]) -> None:
+        if not failed:
+            return
+        listing = "\n".join(f"- {name}: {error}" for name, error in list(failed.items())[:12])
+        more = f"\n(and {len(failed) - 12} more)" if len(failed) > 12 else ""
+        raise ProviderError(
+            f"{len(failed)} pieces could not be made. Everything else is finished and kept.\n{listing}{more}\nChange those shots with change_script or redo_shot, then call render_video again."
+        )
+
+    def description(self) -> str:
+        s = self.script
+        credit = {
+            "original": "Made with AI-generated pictures, voices or music.",
+            "fan_crossover": "Unofficial fan-made work, made with AI. Characters belong to their owners, who did not make or approve this.",
+            "film_commentary": "Commentary with clips from a film whose rights belong to its owners. Made with AI tools.",
+        }[self.brief.mode]
+        tags = " ".join("#" + t.lstrip("#").replace(" ", "") for t in s.hashtags)
+        return f"{s.title}\n\n{s.description}\n\n{credit}\n\n{tags}\n"
+
+
+def _move(shot: Shot) -> str:
+    text = shot.motion.lower()
+    for word, move in (
+        ("pull", "out"),
+        ("zoom out", "out"),
+        ("pan left", "left"),
+        ("pan right", "right"),
+        ("tilt up", "up"),
+        ("tilt down", "down"),
+        ("static", "none"),
+        ("locked", "none"),
+    ):
+        if word in text:
+            return move
+    return "in"
