@@ -5,7 +5,7 @@ The HTML is untrusted. What keeps it away from the network and from the user's f
 2. A Content-Security-Policy, placed first in <head>.
 3. Chrome runs in its own sandbox, resolves no host name, and can only reach the render's own page server:
    HyperFrames' restricted mode sends all other traffic to a proxy inside the render process.
-4. motion/guard.mjs, loaded into every Node process, refuses outgoing connections (that proxy's included).
+4. motion/guard.cjs, loaded into every Node process, refuses outgoing connections (that proxy's included).
 5. HyperFrames is told to leave out files from outside the project folder, and the child processes get a
    minimal environment with a throw-away HOME, so no key or setting of the user is visible to them.
 """
@@ -58,7 +58,7 @@ EXAMPLE_HTML = """<!doctype html>
   #root { position: relative; width: 1080px; height: 1920px; overflow: hidden; color: #fff6e5;
     font-family: "Archivo Black", sans-serif; background: linear-gradient(#0b1026, #3a1d5c 55%, #f2643d); }
   canvas, svg { position: absolute; inset: 0; }
-  .word { position: absolute; left: 90px; font-size: 190px; line-height: 1; opacity: 0;
+  .word { position: absolute; left: 90px; font-size: 160px; line-height: 1; opacity: 0;
     animation: rise 0.7s cubic-bezier(.16,1,.3,1) both; }
   @keyframes rise { from { opacity: 0; transform: translateY(140px) rotate(4deg); } to { opacity: 1; transform: none; } }
 </style>
@@ -67,12 +67,13 @@ EXAMPLE_HTML = """<!doctype html>
 <div id="root" data-composition-id="main" data-start="0" data-duration="4" data-width="1080" data-height="1920">
   <canvas id="sky" width="1080" height="1920"></canvas>
   <svg viewBox="0 0 1080 1920">
-    <circle id="sun" cx="540" cy="1250" r="260" fill="#ffd166"/>
+    <g id="sun"><circle cx="540" cy="1250" r="420" fill="#ff9f5a" opacity=".18"/>
+      <circle cx="540" cy="1250" r="330" fill="#ff9f5a" opacity=".3"/><circle cx="540" cy="1250" r="250" fill="#ffd166"/></g>
     <path id="far" fill="#5b2a6e" d="M-200 1920V1420L120 1180 380 1400 640 1130 900 1390 1300 1200V1920Z"/>
     <path id="near" fill="#1a0f2e" d="M-200 1920V1640L200 1430 520 1660 860 1450 1300 1690V1920Z"/>
   </svg>
   <div class="word" style="top:330px; animation-delay:.2s">CHASE</div>
-  <div class="word" style="top:530px; animation-delay:.45s; color:#ffd166">THE SUN</div>
+  <div class="word" style="top:500px; animation-delay:.45s; color:#ffd166">THE SUN</div>
 </div>
 <script>
   const DURATION = 4;
@@ -340,8 +341,8 @@ def available(settings: Settings | None = None) -> str | None:
         return f"The motion graphics packages are not installed. Run: {INSTALL_COMMAND}"
     if installed != HYPERFRAMES_VERSION:
         return f"HyperFrames {HYPERFRAMES_VERSION} is needed, found {installed}. Run: {INSTALL_COMMAND}"
-    if not (MOTION_DIR / "guard.mjs").is_file():
-        return f"{MOTION_DIR / 'guard.mjs'} is missing. Restore it from the project's source."
+    if not (MOTION_DIR / "guard.cjs").is_file():
+        return f"{MOTION_DIR / 'guard.cjs'} is missing. Restore it from the project's source."
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         return "ffmpeg is not installed. Run: brew install ffmpeg"
     if _find_chrome() is None:
@@ -385,7 +386,7 @@ def _environment(work: Path, tools: list[str]) -> dict[str, str]:
         "HOME": str(work / "home"),
         "TMPDIR": str(work / "tmp"),
         "LANG": "en_US.UTF-8",
-        "NODE_OPTIONS": f"--import={(MOTION_DIR / 'guard.mjs').as_uri()}",
+        "NODE_OPTIONS": f"--require={json.dumps(str(MOTION_DIR / 'guard.cjs'))}",
         "VF_GUARD_PORTS": str(work / "ports"),
         "PRODUCER_RESTRICT_PAGE_NETWORK": "true",
         "HYPERFRAMES_BROWSER_PATH": str(work / "chrome-headless-shell"),
@@ -526,12 +527,12 @@ def _render(html: str, out: Path, size: tuple[int, int], frames: int, tick: Call
         launcher.chmod(0o700)
         args = [
             node, str(PACKAGE_DIR / "bin" / "hyperframes.mjs"), "render", "project", "--output", "out.mp4",
-            "--fps", str(FPS), "--format", "mp4", "--sdr", "--refuse-outside-files",
+            "--fps", str(FPS), "--format", "mp4", "--sdr", "--refuse-outside-files", "--player-ready-timeout", "15000",
             "--workers", str(max(1, min(3, (os.cpu_count() or 1) // 3))),
         ]  # fmt: skip
         if sys.platform == "darwin":
             args.append("--browser-gpu")
-        code, log = _run(args, work, _environment(work, [node, ffmpeg, ffprobe]), tick, 120 + 3 * frames / FPS * 10)
+        code, log = _run(args, work, _environment(work, [node, ffmpeg, ffprobe]), tick, 120 + 30 * frames / FPS)
         errors = _page_errors(log)
         if code != 0 or not (work / "out.mp4").is_file():
             detail = f" Script errors: {' | '.join(errors[:5])}" if errors else ""
