@@ -172,7 +172,7 @@ def test_only_some_shots_are_made_again():
         ],
     )
     faults = [fault(i) for i in ("a", "b", "b", "c")] + [fault("d0", "minor"), fault("d1", fix="")] + [fault(f"d{i}") for i in (2, 3, 4)]
-    assert [f.shot_id for f in review.repairable(script, faults)] == ["b", "d2", "d3"]
+    assert [f.shot_id for f in review.repairable(script, faults)] == ["a", "b", "d2", "d3", "d4"]
 
 
 @pytest.fixture
@@ -201,10 +201,10 @@ def checked(studio, monkeypatch, tmp_path):  # noqa: F811
 
 
 def test_serious_fault_is_made_again_once(checked):
-    p, cuts = checked([fault("s1"), fault("s2", "minor")], [])
+    p, cuts = checked([fault("s1"), fault("s0", "minor")], [])
     assert len(cuts) == 2 and cuts[1][1].endswith("Important: Show a boat.") and cuts[1][0] == cuts[0][0]
     assert p.status == "done" and p.takes == {"s1": 2} and p.warnings == []
-    assert p.quality[1].startswith("Made again: s1") and "Small remark on s2" in p.quality[-1]
+    assert p.quality[1].startswith("Made again: s1") and "Small remark on s0" in p.quality[-1]
 
 
 def test_fault_that_stays_is_reported(checked):
@@ -222,6 +222,32 @@ def test_repair_stays_inside_the_approved_amount(checked, studio):  # noqa: F811
     studio().store.update(studio().p.id, lambda p: setattr(p, "approved_usd", 0.01))
     p, cuts = checked([fault("s1")])
     assert len(cuts) == 1 and p.takes == {} and "costs about" in p.warnings[0]
+
+
+def test_clips_that_follow_a_repair_are_looked_at_again(checked):
+    p, _ = checked([fault("s1"), fault("s2", "minor"), fault("s0", "minor")], [fault("s3", "minor")])
+    remarks = [q[:18] for q in p.quality if q.startswith("Small")]
+    assert remarks == ["Small remark on s0", "Small remark on s3"]
+
+
+def test_the_later_fault_is_chosen_when_money_is_short(studio):  # noqa: F811
+    st = studio()
+    whole, last = [], []
+    for name, into in (("s0", whole), ("s3", last)):
+        before = st.p
+        lengths = st.shot_seconds()
+        for path in st.raw_paths(lengths).values():
+            path.touch()
+        for clips in st._clips.values():
+            for clip in clips:
+                clip.touch()
+        st.repair([fault(name)])
+        into.append(st.estimate().total_usd)
+        st._put_back(before)
+    assert whole[0] > 3 * last[0]
+    st.p = st.store.update(st.p.id, lambda p: setattr(p, "approved_usd", last[0] + 0.01))
+    assert [f.shot_id for f in st.affordable([fault("s0"), fault("s3")])] == ["s3"]
+    assert "s0 should be made again" in st.p.warnings[0]
 
 
 def test_report_only(checked):

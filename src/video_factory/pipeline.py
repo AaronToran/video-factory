@@ -63,6 +63,7 @@ REVIEW_USD = 0.15
 REVIEW_TIMEOUT = 300  # seconds; the finished video must not wait half an hour for an opinion on it
 LLM_CALL_USD = 0.40
 LINE_GAP = 0.15
+FLOW = "One unbroken take that carries on from the opening picture, without a cut. By the end it shows this: "
 KEY_LIFETIME_SECONDS = 23 * 3600  # OpenRouter recognises a repeated order for 24 hours
 VOICE_TAIL = 0.35
 LIPSYNC_MODEL = "heygen/heygen-video-1"
@@ -762,20 +763,28 @@ class Studio:
         return above[0] if above else [r for r in order if r in have][-1]
 
     def _chain(self) -> list[list[Shot]]:
-        """Shots grouped so that a shot continuing the one before is made after it."""
+        """Shots grouped so that a clip is made after the one whose last picture it starts from.
+
+        Code-drawn scenes stand between clips without breaking the flow. Real footage ends it: its pictures are not sent out.
+        """
         groups: list[list[Shot]] = []
+        flowing: list[Shot] | None = None  # the group that ends with the latest generated picture
         for shot in self.script.shots:
-            before = groups[-1][-1] if groups else None
-            if (
-                before
-                and shot.visual == "ai_video"
-                and shot.continue_from_previous
-                and before.visual in ("ai_video", "source_clip")
-            ):
-                groups[-1].append(shot)
-            else:
-                groups.append([shot])
+            if shot.visual == "ai_video" and shot.continue_from_previous and flowing:
+                flowing.append(shot)
+                continue
+            groups.append([shot])
+            if shot.visual in ("ai_video", "still"):
+                flowing = groups[-1]
+            elif shot.visual == "source_clip":
+                flowing = None
         return groups
+
+    def sheets_for(self, shot: Shot, model: video.VideoModel, continued: bool) -> list[Path]:
+        """What the cast looks like, for a clip without a picture of its own, on models that take it beside the opening picture."""
+        if not continued or "first_frame" in model.frames or "image" not in model.inputs or self.use_lipsync(shot):
+            return []
+        return [self.sheet_path(c) for c in shot.characters][: video.MAX_REFERENCES - 1]
 
     def raw_paths(self, seconds: dict[str, float]) -> dict[str, Path]:
         """The finished, normalised picture for every shot."""
@@ -896,7 +905,7 @@ class Studio:
             for length, path in zip(clips, self._clips[shot.id], strict=True):
                 if path.is_file():
                     continue
-                clip_usd += self.clip_price(model, length, shot)
+                clip_usd += self.clip_price(model, length, shot, len(self.sheets_for(shot, model, shot.id not in firsts)))
                 clip_seconds += length
                 clip_count += 1
         if clip_count:
@@ -968,14 +977,14 @@ class Studio:
             line.usd = round(line.usd, 2)
         return Estimate(lines=lines, total_usd=round(sum(x.usd for x in lines), 2), notes=notes)
 
-    def clip_price(self, model: video.VideoModel, length: int, shot: Shot) -> float:
+    def clip_price(self, model: video.VideoModel, length: int, shot: Shot, sheets: int = 0) -> float:
         return video.price(
             model,
             length,
             self.resolution_for(model),
             self.brief.aspect,
             audio=self.native_audio(model, shot),
-            image_refs=1,
+            image_refs=1 + sheets,
         )
 
     # --- making the pieces ----------------------------------------------------------------------------------
@@ -1115,6 +1124,9 @@ class Studio:
         first: Path,
         voice: Path | None,
         out: Path,
+        *,
+        flows: bool = False,
+        sheets: list[Path] | None = None,
     ) -> None:
         """Buy one generated clip, re-joining a job that was already running when the worker stopped."""
         if out.is_file():
@@ -1123,15 +1135,16 @@ class Studio:
         memory = out.stem
         request = video.VideoRequest(
             model=model.id,
-            prompt=f"{shot.prompt}\nMovement: {shot.motion or 'subtle natural movement, slow push in'}\nStyle: {self.look()}",
+            prompt=f"{FLOW if flows else ''}{shot.prompt}\nMovement: {shot.motion or 'subtle natural movement, slow push in'}\nStyle: {self.look()}",
             seconds=length,
             resolution=self.resolution_for(model),
             aspect=self.brief.aspect,
             first_frame=first,
+            references=sheets or [],
             generate_audio=self.native_audio(model, shot),
             audio=voice,
         )
-        usd = self.clip_price(model, length, shot)
+        usd = self.clip_price(model, length, shot, len(request.references))
         expired = waits = 0
         while True:
             self.tick()
@@ -1224,6 +1237,7 @@ class Studio:
         else:
             first = self.make_picture(shot)
         lipsync = voice if self.use_lipsync(shot) else None
+        sheets = self.sheets_for(shot, model, previous is not None)
         parts: list[Path] = []
         # Where each clip ends in the shot. Only the last one is trimmed; if they are short, all slow down a little.
         slower = max(1.0, seconds / sum(clips))
@@ -1233,7 +1247,10 @@ class Studio:
         try:
             for i, length in enumerate(clips):
                 clip = bought[i]
-                self.make_clip(shot, model, length, first, lipsync if i == 0 else None, clip)
+                flows = previous is not None or i > 0
+                self.make_clip(
+                    shot, model, length, first, lipsync if i == 0 else None, clip, flows=flows, sheets=sheets
+                )
                 part = self.assets / f"part-{out.stem}-{i}.mov"
                 frames = ends[i] - (ends[i - 1] if i else 0)
                 shots.normalise(
@@ -1251,9 +1268,9 @@ class Studio:
                     shots.last_frame(clip, first)
         except (ModerationError, video.ClipFailed) as e:
             # Only for this clip itself. No credit, no connection or a bad key must stop the render instead.
-            if previous is not None or not first.is_file() or parts:
+            if not first.is_file() or parts:
                 raise
-            # The picture is already paid for: animate it with a camera move instead of losing the whole video.
+            # There is a picture to start from: give it a camera move instead of losing the whole video. The next clip goes on from it.
             self.warn(f"Shot {shot.id} is a moving still because the video service did not make it: {e}")
             shots.still(first, out, size=self.size, seconds=seconds, move="in", tick=self.tick)
             return
@@ -1460,9 +1477,11 @@ class Studio:
         done = self.cut(stage)
         stage("Checking the video", 0.98)
         problems, faults, notes = self.inspect(done)
-        again = review.repairable(self.script, faults) if self.s.quality_check == "fix" else []
-        if again and self.affordable(again):
+        again = self.affordable(review.repairable(self.script, faults)) if self.s.quality_check == "fix" else []
+        if again:
+            old = self.raw_paths(self.shot_seconds())
             self.repair(again)
+            new = self.raw_paths(self.shot_seconds())
             try:
                 done = self.cut(lambda name, x: stage(f"Making {len(again)} shots again: {name}", 0.98))
             except (BudgetError, ProviderError, MediaError, InputError) as e:
@@ -1471,7 +1490,7 @@ class Studio:
                 self.undo_repair()
             else:
                 notes.append("Made again: " + "; ".join(f"{f.shot_id} ({f.problem.rstrip('.')})" for f in again) + ".")
-                ids = {f.shot_id for f in again}
+                ids = {i for i in new if new[i] != old.get(i)}  # also the clips that carry on from them
                 problems, second, _ = self.inspect(done, only=ids)
                 faults = [f for f in faults if f.shot_id not in ids] + second
         problems += [f"Shot {f.shot_id}: {f.problem}" for f in faults if f.severity == "serious"]
@@ -1538,20 +1557,28 @@ class Studio:
         shutil.rmtree(work, ignore_errors=True)
         return problems, faults, [f"Checked: {', '.join(checked)}."]
 
-    def affordable(self, faults: list[review.Fault]) -> bool:
-        """Whether making these shots again fits in the amount that was approved."""
+    def affordable(self, faults: list[review.Fault]) -> list[review.Fault]:
+        """The faults whose repair fits in the amount that was approved. A clip brings along the clips that carry on from it,
+        so late ones, which are cheaper, are chosen first."""
         if self.s.mock:
-            return True
-        before = self.p
-        self.repair(faults)
-        price = self.estimate().total_usd
-        self._put_back(before)
+            return faults[: review.MOST_REPAIRS]
+        chosen: list[review.Fault] = []
         left = (self.p.approved_usd or 0.0) - self.store.spent(self.p.id)
-        if price <= left + 0.005:
-            return True
-        names = ", ".join(f.shot_id for f in faults)
-        self.warn(f"{names} should be made again, but that costs about ${price:.2f} and ${max(left, 0):.2f} of the approved amount is left.")
-        return False
+        for fault in reversed(faults):
+            if len(chosen) == review.MOST_REPAIRS:
+                break
+            before = self.p
+            self.repair([fault, *chosen])
+            price = self.estimate().total_usd
+            self._put_back(before)
+            if price <= left + 0.005:
+                chosen.insert(0, fault)
+            else:
+                self.warn(
+                    f"{fault.shot_id} should be made again, but with the clips that follow from it that costs about ${price:.2f}, "
+                    f"and ${max(left, 0):.2f} of the approved amount is left."
+                )
+        return chosen
 
     def repair(self, faults: list[review.Fault]) -> None:
         """Order new takes, with what the picture must show added to the plan of the shot."""

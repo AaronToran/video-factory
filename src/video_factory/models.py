@@ -65,7 +65,11 @@ class Shot(Model):
         "", max_length=40, description="source_clip only: id of a file in the footage archive. Empty: the film in source_media"
     )
     transition: Literal["cut", "fade"] = "cut"
-    continue_from_previous: bool = Field(False, description="Start from the last frame of the shot before")
+    continue_from_previous: bool = Field(
+        True,
+        description="ai_video only: start from the last picture of the generated shot before it, so that the film flows on. "
+        "False starts from a new picture, for a change of place or time",
+    )
 
     @model_validator(mode="after")
     def _check(self) -> Shot:

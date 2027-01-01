@@ -74,7 +74,9 @@ Every finished video is checked before status becomes done: pictures, sound, cap
 inside the approved amount. `quality` and `warnings` in get_video say what was found; pass what is left on to the user.
 
 After a render, look_at_video shows you frames. Fix one shot with redo_shot, or anything else with change_script; only
-the changed pieces are made and paid for again. Finished pieces are never bought twice."""
+the changed pieces are made and paid for again. Finished pieces are never bought twice.
+Generated clips flow on: each starts from the last picture of the clip before it, so making one again also makes and charges
+the clips after it, up to the next shot with continue_from_previous false. Tell the user the new price first."""
 
 mcp: FastMCP = FastMCP("video-factory", instructions=INSTRUCTIONS, version=__version__)
 READ = {"readOnlyHint": True, "openWorldHint": False}
@@ -709,7 +711,9 @@ def redo_shot(
     ] = None,
     motion: Annotated[str | None, Field(description="New movement description", max_length=1500)] = None,
 ) -> VideoStatus:
-    """Mark one shot, the music or a character to be made again. Returns the new price; call render_video to do it."""
+    """Mark one shot, the music or a character to be made again. Returns the new price; call render_video to do it.
+
+    The clips that carry on from a generated shot are made again with it, and the price includes them."""
     with _Friendly():
         settings, store = _open()
         project = _idle(store, project_id)

@@ -98,8 +98,8 @@ December 2026 clip prices and a 15% allowance for retries. The 15 minute column 
 lower qualities are scaled up. A 15 minute `premium` video costs more than the default limit of $120 for each project, so raise
 `VF_MAX_PROJECT_USD` and `VF_MAX_DAILY_USD` for one, or choose `standard`.
 
-Muse Video 2 follows the picture a shot starts from closely, but not exactly, so a shot that carries on from the one before may
-join less smoothly than with `premium`.
+Each clip that carries on from the one before (see [How the clips flow](#how-the-clips-flow)) needs no picture of its own, which
+saves about $0.06. So a video with few changes of scene costs a little less than the table says.
 
 For slightly better clips than HappyWan at about three times its price ($0.62 per second at 1080p), set
 `VF_VIDEO_MODEL_PREMIUM=bytedance/seedance-2.6`.
@@ -133,7 +133,7 @@ price is known; it costs a few cents, and at most `VF_MAX_SCRIPT_USD` (3) for ea
 bill a minimum length or charge for a clip that failed, so also set a limit in your OpenRouter, ElevenLabs and OpenRelay accounts.
 
 Finished pieces are kept. After a failure, a cancel or a restart, `render_video` goes on from there and does not buy them again.
-Changing one shot buys only that shot. The film may get a little longer or shorter instead of changing the others.
+Changing one shot buys that shot and the clips that [carry on from it](#how-the-clips-flow). The film may get a little longer or shorter instead of changing the others.
 
 ## Connect your AI
 
@@ -171,6 +171,23 @@ background, even when your AI disconnects. Your AI asks `get_video` how far it i
 Up to three videos are made at the same time, and a slow one does not hold up the others; `VF_VIDEOS_AT_ONCE` in `.env` changes
 the number. Further ones wait in line. The daily spending limit counts all of them together.
 Keep the computer on and awake. On a Mac, the factory prevents idle sleep while it works, but closing a laptop's lid pauses it.
+
+## How the clips flow
+
+The first generated clip starts from a made picture. Every later clip starts from the last picture of the clip before it, so the video
+flows on.
+
+- **Change of place or time:** the script writer starts such a shot from a new picture. In your own script, give it
+  `"continue_from_previous": false`.
+- **Code-drawn scenes in between:** the next clip goes on where the last clip stopped.
+- **Stills:** a still has its own picture, and the next clip goes on from the end of the still.
+- **Real footage:** its pictures are not sent to the video service, so the next clip starts from a new picture.
+- **The model matters:** HappyWan (`premium`) takes the last picture as its exact first frame. Muse Video 2 (`standard`) takes it only as
+  a guide, together with the pictures of the characters, so a join may show a small jump.
+- **Time:** the clips of one scene are made one after another, because each needs the end of the one before. Different scenes are still
+  made side by side, three at a time.
+- **Doing one clip again** also makes and charges the clips after it, up to the next new picture. The price you are shown includes them.
+- **Long scenes:** small faults can add up from clip to clip. A new scene starts fresh.
 
 ## Videos that explain a topic
 
@@ -239,7 +256,7 @@ Every finished video is checked before it is called done:
 - **Sound:** silence, and with an ElevenLabs key it listens to the speech and compares it with the script.
 - **Captions:** too fast to read, or after the end.
 
-Up to three shots with a serious fault are made again once, if that fits in the amount you approved. What is still wrong is listed in `warnings`.
+Up to three shots with a serious fault are made again once, with the clips that carry on from them, if that fits in the amount you approved. What is still wrong is listed in `warnings`.
 Set `VF_QUALITY_CHECK` in `.env` to `report` to only be told, or `off` for no model and no cost. It can miss things, so
 watch the video yourself too.
 
@@ -297,7 +314,7 @@ Files are in `data/projects/<project_id>/output/`: the video, and `description.t
   were tested against copies of their documented answers. Start with one short `standard` video.
 - Generated shots can still get faces, hands or an outfit wrong. That is what `look_at_video` and `redo_shot` are for.
 - The video services decide what they accept. Some refuse famous characters. A refused picture stops the render with the reason;
-  a refused or failed clip becomes a picture with a camera move, and a warning says so; `redo_shot` tries it again.
+  a refused or failed clip becomes a picture with a camera move (in a flowing scene, the last picture of the clip before), and a warning says so; `redo_shot` tries it again.
 - `lipsync` is experimental. Without it, mouths do not match the words.
 - Copy-protected films (DVD, Blu-ray, streaming downloads) cannot be read, and the factory does not remove protection.
 - **Rights.** Private watching is one thing; posting is another. Crossovers and film clips use other people's work, sites scan for

@@ -120,13 +120,12 @@ def check_speech(script: Script, heard: list[Word], spans: list[Span]) -> list[s
 
 
 def repairable(script: Script, faults: list[Fault]) -> list[Fault]:
-    """Serious faults of shots that can be made again without making others again, one for each shot."""
+    """Serious faults of shots that can be made again, one for each shot."""
     chosen: dict[str, Fault] = {}
-    for number, shot in enumerate(script.shots):
-        after = script.shots[number + 1] if number + 1 < len(script.shots) else None
-        if shot.visual == "source_clip" or (after and after.continue_from_previous):
+    for shot in script.shots:
+        if shot.visual == "source_clip":
             continue
         fault = next((f for f in faults if f.shot_id == shot.id and f.severity == "serious" and f.fix.strip()), None)
         if fault:
             chosen[shot.id] = fault
-    return list(chosen.values())[:MOST_REPAIRS]
+    return list(chosen.values())

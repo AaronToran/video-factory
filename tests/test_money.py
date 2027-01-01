@@ -6,6 +6,7 @@ import pytest
 
 from video_factory.config import load_settings
 from video_factory.errors import BudgetError, Cancelled, MediaError, ProviderError
+from video_factory.media import shots
 from video_factory.models import Brief, Character, Line, Script, Shot
 from video_factory.pipeline import Studio
 from video_factory.providers import images, llm, mock, video
@@ -117,7 +118,10 @@ def test_a_failed_clip_becomes_a_still_with_a_warning(studio, monkeypatch):
     assert "moving still" in st.store.get(st.p.id).warnings[0]
 
 
-def test_changing_one_line_leaves_the_other_footage_alone(studio):
+@pytest.mark.parametrize("flows, changed", [(False, ["s1"]), (True, ["s1", "s2", "s3"])])
+def test_changing_one_line_touches_only_the_clips_that_carry_on(studio, flows, changed):
+    st = studio()
+    st.store.update(st.p.id, lambda p: [setattr(s, "continue_from_previous", flows) for s in p.script.shots])
     st = studio()
     st.plan_lengths = st.shot_seconds()
     before = st.raw_paths(st.plan_lengths)
@@ -130,7 +134,7 @@ def test_changing_one_line_leaves_the_other_footage_alone(studio):
     st.store.update(st.p.id, longer)
     st = studio()
     after = st.raw_paths(st.shot_seconds())
-    assert [k for k in before if before[k] != after[k]] == ["s1"]
+    assert [k for k in before if before[k] != after[k]] == changed
 
 
 def test_clip_is_reused_when_only_the_trim_changes(studio):
@@ -284,3 +288,65 @@ def test_estimate_has_explainer_scenes_and_no_video(explained):
 
     lines = {x.item: x.usd for x in explained().estimate().lines}
     assert lines["Explainer scenes"] == EXPLAINER_USD and "Video" not in lines and "Pictures" not in lines
+
+
+def chain_of(studio, *shots):
+    st = studio()
+    st.store.update(st.p.id, lambda p: setattr(p.script, "shots", list(shots)))
+    return [[s.id for s in group] for group in studio()._chain()]
+
+
+def a_shot(name, visual="ai_video", **more):
+    return Shot(id=name, visual=visual, duration=4, prompt=name, **more)
+
+
+def test_every_clip_carries_on_from_the_generated_one_before(studio):
+    assert chain_of(studio, a_shot("a"), a_shot("b"), a_shot("c")) == [["a", "b", "c"]]
+    # Code-drawn scenes in between do not break the flow; a still hands over its last picture.
+    drawn = a_shot("m", "motion_graphics"), a_shot("e", "explainer")
+    assert chain_of(studio, a_shot("a"), *drawn, a_shot("b")) == [["a", "b"], ["m"], ["e"]]
+    assert chain_of(studio, a_shot("a"), a_shot("p", "still"), a_shot("b")) == [["a"], ["p", "b"]]
+    # A new scene, and real footage, start from a new picture.
+    assert chain_of(studio, a_shot("a"), a_shot("b", continue_from_previous=False), a_shot("c")) == [["a"], ["b", "c"]]
+    assert chain_of(studio, a_shot("a"), a_shot("f", "source_clip", source_start=1), a_shot("b")) == [["a"], ["f"], ["b"]]
+
+
+@pytest.mark.parametrize("model, sheets", [("alibaba/wan-3.0", 0), ("meta/muse-video-2", 1)])
+def test_next_clip_gets_the_last_picture_and_no_new_one(studio, monkeypatch, model, sheets):
+    known = video.VideoModel("meta/muse-video-2", (4, 5), ("720p",), ("16:9",), (), ("text", "image"), True, {"video_output_seconds_720p": "0.08"})
+    usual = video.get_model
+    monkeypatch.setattr(video, "get_model", lambda s, name: known if name == known.id else usual(s, name))
+    service, sent, starts = Service(monkeypatch), [], []
+    monkeypatch.setattr(video, "submit", lambda s, r, key, tick: (sent.append(r), service.submit(s, r, key, tick))[1])
+    real = shots.last_frame
+    monkeypatch.setattr(shots, "last_frame", lambda clip, out, **k: (starts.append((clip, out)), real(clip, out, **k))[1])
+    st = studio()
+    st.store.update(st.p.id, lambda p: (setattr(p, "video_model", model), [s.characters.append("hero") for s in p.script.shots]))
+    st = studio()
+    st.make_sheet("hero")
+    seconds = st.shot_seconds()
+    raw = st.raw_paths(seconds)
+    first, second = st.script.shots[:2]
+    st.make_shot(first, seconds["s0"], None, None, raw["s0"], st._clips["s0"])
+    st.make_shot(second, seconds["s1"], None, raw["s0"], raw["s1"], st._clips["s1"])
+    assert starts == [(raw["s0"], sent[1].first_frame)]
+    assert not st.picture_path(second).is_file()
+    assert "without a cut" in sent[1].prompt and "without a cut" not in sent[0].prompt
+    assert [len(r.references) for r in sent] == [0, sheets]
+
+
+def test_a_failed_clip_in_a_chain_holds_the_last_picture(studio, monkeypatch):
+    service = Service(monkeypatch)
+    st = studio()
+    seconds = st.shot_seconds()
+    raw = st.raw_paths(seconds)
+    first, second = st.script.shots[:2]
+    st.make_shot(first, seconds["s0"], None, None, raw["s0"], st._clips["s0"])
+    service.on_wait = once(video.ClipFailed("it broke"))
+    st.make_shot(second, seconds["s1"], None, raw["s0"], raw["s1"], st._clips["s1"])
+    assert raw["s1"].is_file() and "moving still" in st.store.get(st.p.id).warnings[0]
+
+
+def test_estimate_has_one_picture_for_each_flowing_scene(studio):
+    lines = {x.item: x.detail for x in studio().estimate().lines}
+    assert lines["Pictures"] == "1 pictures" and lines["Video"].startswith("4 clips")

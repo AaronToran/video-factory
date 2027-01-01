@@ -31,7 +31,7 @@ You write scripts that a machine turns into a finished video, shot by shot. Retu
 Craft
 - Open on the most arresting image or line. No throat-clearing, no "in a world".
 - Every shot changes something: information, emotion, or position. End with a payoff.
-- Vary shot size and angle. Match eyelines, screen direction, time of day and wardrobe between shots.
+- Vary shot size and angle; between ai_video shots of one scene, by moving the camera there. Match eyelines, screen direction, time of day and wardrobe between shots.
 - Dialogue is short and playable. Never narrate what the picture already shows.
 
 Picture prompts (`prompt`)
@@ -224,7 +224,10 @@ def _rules(brief: Brief, max_ai: float, voices: dict[str, str], chosen: str | No
         f"Frame shape: {brief.aspect}. Visual style: {look}.\n"
         f"Music: {brief.music or 'choose what suits it'}.\n{voice}\n{mix}\n"
         f"ai_video shots last 2 to {max_ai:g} seconds; stills 2 to 8; motion_graphics 3 to 12; explainer 8 to 20.\n"
-        "Set continue_from_previous only when a shot is the same unbroken camera take as the shot before it.\n"
+        "Each ai_video shot starts from the exact last picture of the generated shot before it, so a scene is one flowing take. Write it "
+        "that way: the shot opens where the one before ended, with the same people, place and framing, and `motion` says how the camera "
+        "and the people get from there to what `prompt` shows. Motion_graphics in between do not break the flow. Set "
+        "continue_from_previous to false only where the film cuts to another place or time: that shot starts from a new picture.\n"
         "Shot ids are s001, s002, ... in order. Character ids are short lowercase words."
     )
 

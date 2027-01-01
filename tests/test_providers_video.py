@@ -155,6 +155,8 @@ def test_first_frame_becomes_a_reference_when_frames_are_not_supported(server, s
     _, body = submitted(server, settings, ask("meta/muse-video-2", first_frame=picture))
     assert len(body["input_references"]) == 1 and "frame_images" not in body
     assert body["prompt"] == video.OPENING + "a fox"
+    _, body = submitted(server, settings, ask("meta/muse-video-2", first_frame=picture, references=[picture]))
+    assert len(body["input_references"]) == 2 and body["prompt"] == video.OPENING + video.SHEETS + "a fox"
 
 
 def test_lipsync_sends_the_sound(server, settings, picture, tmp_path):
