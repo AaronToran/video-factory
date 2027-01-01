@@ -9,6 +9,8 @@ and gives back one MP4 file.
 | A new short, story, anime or drama | `original` | Everything is invented from your idea |
 | Voice-over on film clips | `film_commentary` | It studies a film file on your computer, picks clips, writes the narration and cuts it together |
 | A video that explains a topic | `original` | Chosen by itself when the idea is to explain something: narrated 2D and 3D animation drawn by code, with no picture or video cost |
+| A video cut from your own footage | `original` with `visuals: "footage"` | It searches your indexed archive, picks the clips, writes the narration and cuts them together |
+| A video built like one you like | any, with `reference_media` | It copies the pacing and structure of that video for your new subject |
 | A "what if" crossover | `fan_crossover` | A new scene with characters from different shows or films |
 
 ## Set up
@@ -103,6 +105,7 @@ lower qualities are scaled up.
 | `ai_video` | Every shot animated | about 25% more |
 | `stills` | Pictures with camera moves | far less, about $0.06 for each picture |
 | `motion_graphics` | Animated diagrams, titles and simple cartoons drawn by code | about $0.20 a scene, free with `claude_code` |
+| `footage` | Clips from [your own footage](#videos-from-your-own-footage), with some code-drawn titles and diagrams | no picture or video cost |
 
 See [Videos that explain a topic](#videos-that-explain-a-topic) for how `auto` decides.
 
@@ -171,7 +174,63 @@ fights, dramas and film commentary are made as before.
 - In your own script, give a shot `"visual": "explainer"` and, if you like, set the script's `explainer_style`.
 - Each scene is checked for script errors, and for words that overlap, leave the frame or sit under the captions. Faults go back
   to the scene writer, up to two times. If a scene never works, a simpler drawing takes its place and a warning says so.
-- The facts come from the language model, so check them before you publish.
+- The facts come from a web search made before writing (see below). Check them before you publish all the same.
+
+## Videos from your own footage
+
+The factory can index a folder of videos and cut new videos from it. The folder can be a connected network drive, and it is only read.
+
+1. Put the folder in `.env` as `VF_FOOTAGE_DIR`.
+2. Index it. This notes the folder names, length, small pictures, and the words of subtitles in or beside each file. It is free.
+
+```bash
+uv run video-factory index
+```
+
+3. Optional, and recommended: describe the pictures too, so that you can search for what is seen. With
+   `VF_LLM_PROVIDER=claude_code` it uses your Claude plan. With OpenRouter it costs roughly 5 to 10 cents a film; `--spend` is the most it may use.
+
+```bash
+uv run video-factory index --describe --spend 5
+```
+
+Folders can be nested to any depth. The folder that holds a file is its title and the folders above it are its categories, so
+`Films/Noir/Night Train/movie.mkv` is found by "noir", by "night train", and together with what is in it: "noir rain umbrella".
+
+- Run the command again at any time. Only new and changed files are opened, and you can stop it with Ctrl+C and go on later. If you
+  move a file or rename its folder, what is known about it is kept.
+- The index is in `data/footage`. Searching and script writing work without the drive; cutting the clips needs it.
+- `--only "noir 1950"` indexes just the files with those words in their place. `--transcribe` writes down speech where there are no
+  subtitles, with ElevenLabs, for $0.20 per hour of footage.
+- `uv run video-factory search "rain umbrella"` tries a search. Your AI has the same as `search_footage`, and `look_at_footage` to see a file.
+- Then ask for a video with `visuals: "footage"`. `footage_from` limits it to some folders. In your own script, a shot with
+  `"visual": "source_clip"` takes `source` (the `clip_id` of a file) and `source_start`.
+
+## A video built like one you like
+
+Give `reference_media` the path of a video file, such as a Short. The factory measures its cuts and speech, studies how it opens, builds up
+and ends, and writes your new subject to the same plan. Length and shape follow it too, unless you choose them. Its words, people and
+pictures are not copied. Links are not accepted, only files. A `.srt` with the same name beside it, or an ElevenLabs key, lets
+it study the words as well.
+
+## Facts from the web
+
+Before writing a video that states facts, the script model searches the web and the writer keeps to what was found. `get_video` lists the pages,
+and they are added to `description.txt`. Stories are not researched. `research_facts` can be `on` or `off` instead of `auto`. It costs roughly 10 to 20 cents, or
+nothing extra with `claude_code`, and counts toward `VF_MAX_SCRIPT_USD`.
+
+## The check before you get a video
+
+Every finished video is checked before it is called done:
+
+- **Pictures:** the script model looks at every shot for broken or malformed pictures, the wrong subject, and words that cannot be read.
+  In videos with very many shots it sees a selection.
+- **Sound:** silence, and with an ElevenLabs key it listens to the speech and compares it with the script.
+- **Captions:** too fast to read, or after the end.
+
+Up to three shots with a serious fault are made again once, if that fits in the amount you approved. What is still wrong is listed in `warnings`.
+Set `VF_QUALITY_CHECK` in `.env` to `report` to only be told, or `off` for no model and no cost. It can miss things, so
+watch the video yourself too.
 
 ## Your AI's own voice
 
@@ -206,6 +265,7 @@ default model, Eleven v4, ignores `style` and `speed`.
 | `look_at_video` | A sheet of frames, so your AI can judge the result |
 | `redo_shot` | Make one shot, the music or a character again |
 | `cancel_video` | Stop |
+| `index_footage`, `search_footage`, `look_at_footage` | Your own footage archive |
 | `list_voices`, `list_video_models` | What you can choose from, with prices |
 
 ### Examples to say to your AI
@@ -213,6 +273,8 @@ default model, Eleven v4, ignores `style` and `speed`.
 - "Make a 60 second vertical anime: a lighthouse keeper befriends a storm. Spend up to $10."
 - "Make a 2 minute what-if: a famous detective meets a famous vampire, noir style, 16:9. Show me the script and price first."
 - "Explain why noise-cancelling headphones go quiet, in 40 seconds, 16:9."
+- "Make a 60 second video about rainy nights from my own footage, only from the Noir folder."
+- "Here is a Short I like: /path/to/short.mp4. Make one built the same way, about how locks work."
 - "Take /path/to/film.mp4 and make a 90 second commentary on why the ending works." A `.srt` file with the same name
   beside the film is used if there is one. Otherwise ElevenLabs writes down the speech, for $0.20 per hour of film.
 

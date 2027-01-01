@@ -48,6 +48,7 @@ def _check(_: argparse.Namespace) -> None:
     print(f"Scripts: {report.script_writer}")
     for name, model in report.video_models.items():
         print(f"Video, {name}: {model}")
+    print(f"Your footage: {report.footage_archive}")
     for m in report.missing:
         print(f"Missing: {m.what}. {m.why}. Fix: {m.fix}")
 
@@ -66,6 +67,34 @@ def _practice(args: argparse.Namespace) -> None:
     sys.exit(0 if status.status == "done" else 1)
 
 
+def _index(args: argparse.Namespace) -> None:
+    from .archive import Archive
+
+    wide = sys.stdout.isatty()
+
+    def say(text: str) -> None:
+        print(f"\r\033[K{text[:110]}" if wide else text, end="" if wide else "\n", flush=True)
+
+    archive = Archive(load_settings())
+    try:
+        archive.update(describe=args.describe, transcribe=args.transcribe, usd=args.spend, only=args.only, say=say)
+    except KeyboardInterrupt:
+        sys.exit("\nStopped. Run it again to go on from here.")
+    finally:
+        print()
+    state = archive.status()
+    print(f"{state['files']} files, {state['hours']} hours. {state['with_speech']} with speech, {state['described']} with described pictures.")
+    if state["unreadable"]:
+        print(f"{state['unreadable']} files could not be read and are left out.")
+
+
+def _search(args: argparse.Namespace) -> None:
+    from .archive import Archive
+
+    for hit in Archive(load_settings()).search(args.words, limit=args.limit, within=args.within):
+        print(f"{hit.clip.id}  {hit.start:8.1f}s  {hit.clip.path}\n            {hit.text[:160]}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="video-factory", description="Makes videos for an AI over MCP.")
     parser.add_argument("--version", action="version", version=__version__)
@@ -80,6 +109,17 @@ def main() -> None:
     practice.add_argument("--seconds", type=float, default=20)
     practice.add_argument("--aspect", choices=["9:16", "16:9", "1:1"], default="9:16")
     practice.set_defaults(run=_practice)
+    index = sub.add_parser("index", help="index your own footage (VF_FOOTAGE_DIR), or bring the index up to date")
+    index.add_argument("--only", default="", help="only files whose folders or name contain these words")
+    index.add_argument("--describe", action="store_true", help="also describe the pictures, so that you can search for what is seen")
+    index.add_argument("--transcribe", action="store_true", help="also write down speech where there are no subtitles (ElevenLabs)")
+    index.add_argument("--spend", type=float, default=0.0, metavar="USD", help="the most this run may spend on those two")
+    index.set_defaults(run=_index)
+    search = sub.add_parser("search", help="search the footage index")
+    search.add_argument("words")
+    search.add_argument("--within", default="", help="only files whose folders or name contain these words")
+    search.add_argument("--limit", type=int, default=15)
+    search.set_defaults(run=_search)
     args = parser.parse_args()
     try:
         load_settings()

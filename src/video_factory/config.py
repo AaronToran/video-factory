@@ -57,6 +57,9 @@ class Settings:
     max_daily_usd: float = 150.0
     max_script_usd: float = 3.0
     concurrency: int = 3
+    # The user's own footage, for visuals="footage". Only read, never written to.
+    footage_dir: Path | None = None
+    quality_check: str = "fix"
     mock: bool = False
 
     def video_model(self, quality: str) -> str:
@@ -119,5 +122,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
         max_daily_usd=_number(values, "VF_MAX_DAILY_USD", d.max_daily_usd, 0, 100_000),
         max_script_usd=_number(values, "VF_MAX_SCRIPT_USD", d.max_script_usd, 0, 1000),
         concurrency=int(_number(values, "VF_CONCURRENCY", d.concurrency, 1, 16)),
+        footage_dir=Path(values["VF_FOOTAGE_DIR"]).expanduser().absolute() if values.get("VF_FOOTAGE_DIR") else None,
+        quality_check=_choice(values, "VF_QUALITY_CHECK", d.quality_check, ("fix", "report", "off")),
         mock=(values.get("VF_MOCK", "0").lower() in ("1", "true", "yes", "on")),
     )

@@ -14,7 +14,8 @@ from fastmcp.exceptions import ToolError
 from fastmcp.utilities.types import Image
 from pydantic import Field, ValidationError
 
-from . import __version__, explainer, motion
+from . import __version__, explainer, motion, reference, research
+from .archive import SHEET, Archive
 from .config import Settings, load_settings
 from .errors import FactoryError, InputError
 from .media import film, shots
@@ -37,7 +38,7 @@ from .planner import check
 from .providers import speech, video
 from .store import Store
 from .styles import STYLES
-from .worker import approve, auto_render, ensure_worker
+from .worker import approve, auto_render, ensure_worker, start_indexing
 
 INSTRUCTIONS = """Makes finished videos (5 seconds to 15 minutes) from an idea: script, pictures, animation, voices, music,
 captions and editing.
@@ -57,6 +58,20 @@ Explaining a topic
 Videos that explain something (how, why, what, the history of) are made of animated explainer scenes by themselves, with no
 picture or video cost. For a script of your own, give those shots visual "explainer", and set explainer_style to an id from
 check_setup if you have a preference. visuals="ai_video" or "mixed" keeps explainer scenes out.
+
+Using the user's own footage
+search_footage looks through the user's indexed archive by folder names, by what is seen and by what is said. With
+visuals="footage" the script writer searches it itself and cuts the video from it. In a script of your own, a shot with visual
+"source_clip" takes `source` (a clip_id) and `source_start` (seconds). look_at_footage shows you a file before you use it.
+
+Following a video the user likes
+Pass reference_media, a video file on this computer. Its pacing and structure are used for the new subject; its content is not.
+
+Facts
+Videos that state facts are researched on the web first. get_video lists the sources.
+
+Every finished video is checked before status becomes done: pictures, sound, captions. Serious faults are made again once,
+inside the approved amount. `quality` and `warnings` in get_video say what was found; pass what is left on to the user.
 
 After a render, look_at_video shows you frames. Fix one shot with redo_shot, or anything else with change_script; only
 the changed pieces are made and paid for again. Finished pieces are never bought twice."""
@@ -102,6 +117,7 @@ class SetupReport(Model):
     styles: list[str]
     explainer_styles: dict[str, str]
     videos_folder: str
+    footage_archive: str
 
 
 class VideoStatus(Model):
@@ -118,6 +134,8 @@ class VideoStatus(Model):
     resolution: str = ""
     file: str | None = None
     file_seconds: float | None = None
+    quality: list[str] = Field(default_factory=list, description="What the check before handing over found and did")
+    sources: list[str] = Field(default_factory=list, description="Web pages the facts come from")
     error: str = ""
     warnings: list[str] = Field(default_factory=list)
 
@@ -217,6 +235,8 @@ def _status(settings: Settings, store: Store, p: Project) -> VideoStatus:
         resolution=p.resolution,
         file=p.output,
         file_seconds=p.output_seconds,
+        quality=p.quality if p.status == "done" else [],
+        sources=research.sources(p.research),
         error=p.error,
         warnings=p.warnings,
     )
@@ -237,6 +257,13 @@ def _queue_plan(settings: Settings, store: Store, project_id: str, args: str = "
 
     store.enqueue(project_id, "plan", args, change)
     ensure_worker(settings, store)
+
+
+def _footage_line(s: Settings) -> str:
+    state = Archive(s).status()
+    if not state["files"]:
+        return "Not indexed yet; run index_footage." if s.footage_dir else "Not set up. Optional: set VF_FOOTAGE_DIR in the .env file."
+    return f"{state['files']} files, {state['hours']:g} hours, {state['described']} with described pictures. {state['progress']}"
 
 
 @mcp.tool(annotations=READ)
@@ -292,6 +319,7 @@ def check_setup() -> SetupReport:
             styles=sorted(STYLES),
             explainer_styles={s.id: f"{s.title}: {', '.join(s.best_for)}" for s in explainer.styles().values()},
             videos_folder=str(s.data_dir / "projects"),
+            footage_archive=_footage_line(s),
         )
 
 
@@ -311,8 +339,13 @@ def create_video(
             description="original: a new story, short or explainer. film_commentary: voice-over on clips cut from a film file the user has. fan_crossover: 'what if' story with existing characters"
         ),
     ] = "original",
-    duration_seconds: Annotated[float, Field(ge=5, le=900)] = 45,
-    aspect: Annotated[Aspect, Field(description="9:16 for phones, 16:9 for TV and YouTube")] = "9:16",
+    duration_seconds: Annotated[
+        float | None, Field(ge=5, le=900, description="Default 45, or the length of reference_media")
+    ] = None,
+    aspect: Annotated[
+        Aspect | None,
+        Field(description="9:16 for phones, 16:9 for TV and YouTube. Default 9:16, or the shape of reference_media"),
+    ] = None,
     quality: Annotated[
         Quality,
         Field(
@@ -346,7 +379,7 @@ def create_video(
     visuals: Annotated[
         Visuals,
         Field(
-            description="auto: when the video explains a topic (how, why, what, history of), animated explainer scenes drawn by code; otherwise mixed. explainer: always explainer scenes, no picture or video cost. ai_video: all moving footage. mixed: cheaper blend. stills: pictures with camera moves. motion_graphics: drawn by code, no picture or video cost"
+            description="auto: when the video explains a topic (how, why, what, history of), animated explainer scenes drawn by code; otherwise mixed. explainer: always explainer scenes, no picture or video cost. ai_video: all moving footage. mixed: cheaper blend. stills: pictures with camera moves. motion_graphics: drawn by code, no picture or video cost. footage: cut from the user's own indexed footage archive, no picture or video cost"
         ),
     ] = "auto",
     lipsync: Annotated[
@@ -362,6 +395,20 @@ def create_video(
             description="film_commentary only: absolute path of the film file. A .srt or .vtt with the same name beside it is used too"
         ),
     ] = None,
+    reference_media: Annotated[
+        str | None,
+        Field(
+            description="Absolute path of a video the user likes. The new video gets its pacing and structure, with a new subject. A .srt or .vtt beside it is used too"
+        ),
+    ] = None,
+    footage_from: Annotated[
+        str,
+        Field(description="visuals='footage' only: use only files whose folders or name contain all these words", max_length=300),
+    ] = "",
+    research_facts: Annotated[
+        Literal["auto", "on", "off"],
+        Field(description="Look facts up on the web before writing. auto: when the video states facts about the real world"),
+    ] = "auto",
     script: Annotated[
         Script | None, Field(description="Your own finished script, to skip the script writer")
     ] = None,
@@ -383,11 +430,15 @@ def create_video(
             raise InputError(
                 f"auto_approve_usd is above VF_MAX_PROJECT_USD (${settings.max_project_usd:.2f}) in the .env file. Only the user may raise that."
             )
+        if reference_media:
+            liked = film.check_source(Path(reference_media))
+            duration_seconds = duration_seconds or min(900.0, max(5.0, round(liked.duration)))
+            aspect = aspect or reference.nearest_aspect(liked.width, liked.height)
         brief = Brief(
             idea=idea,
             mode=mode,
-            duration_seconds=duration_seconds,
-            aspect=aspect,
+            duration_seconds=duration_seconds or 45,
+            aspect=aspect or "9:16",
             quality=quality,
             style=style,
             music=music,
@@ -402,6 +453,9 @@ def create_video(
             lipsync=lipsync,
             characters=characters or [],
             source_media=source_media,
+            reference_media=reference_media,
+            footage_from=footage_from,
+            research=research_facts,
             rights_note=rights_note,
         )
         if brief.source_media:
@@ -429,7 +483,7 @@ def create_video(
         project = store.update(project.id, setup)
         if script:
             studio = Studio(settings, store, project)
-            studio.save_script(check(script, brief, studio.film_length_only()))
+            studio.save_script(check(script, brief, studio.film_length_only(), studio.clip_lengths(script)))
             auto_render(settings, store, project.id)
         else:
             _queue_plan(settings, store, project.id)
@@ -491,7 +545,7 @@ def change_script(
         if script:
             _check_files(script.characters, None)
             studio = Studio(settings, store, project)
-            studio.save_script(check(script, project.brief, studio.film_length_only()))
+            studio.save_script(check(script, project.brief, studio.film_length_only(), studio.clip_lengths(script)))
         else:
             _queue_plan(
                 settings,
@@ -663,7 +717,7 @@ def redo_shot(
             raise InputError(f"There is no shot {shot_id!r}. Call get_script to see the ids.")
         if shot and shot.visual == "source_clip":
             raise InputError(
-                f"{shot_id} is a piece of the film. Use change_script to choose another moment (source_start)."
+                f"{shot_id} is a piece of existing footage. Use change_script to choose another moment (source_start) or file (source)."
             )
         if shot:
             shot.prompt = prompt or shot.prompt
@@ -712,6 +766,146 @@ def look_at_video(project_id: ProjectId, frames: Annotated[int, Field(ge=4, le=2
                 cell=cell,
             )
             return Image(data=sheet.read_bytes(), format="jpeg")
+
+
+class FootageHit(Model):
+    clip_id: str
+    title: str
+    categories: list[str]
+    file: str = Field(description="Place in the footage folder")
+    file_seconds: float
+    start: float
+    end: float
+    found: Literal["seen", "said", "name"] = Field(description="name: only the folder or file name matched")
+    text: str = ""
+
+
+class FootageResult(Model):
+    hits: list[FootageHit]
+    note: str = ""
+
+
+class FootageStatus(Model):
+    files: int
+    hours: float
+    looked_at: int
+    with_speech: int
+    with_described_pictures: int
+    unreadable: int
+    indexing_now: bool
+    progress: str
+
+
+def _archive_note(state: dict) -> str:
+    if not state["files"]:
+        return "The footage is not indexed yet. The user sets VF_FOOTAGE_DIR in .env, then call index_footage."
+    if not state["described"]:
+        return "Pictures are not described yet, so only names and speech can be found. index_footage with describe_pictures=true adds that."
+    return ""
+
+
+@mcp.tool(annotations=READ)
+def search_footage(
+    words: Annotated[
+        str,
+        Field(description="Names of folders or titles, things seen, things said, in any mix: 'beach 1994 children running'", min_length=1, max_length=300),
+    ],
+    within: Annotated[str, Field(description="Only files whose folders or name contain all these words", max_length=300)] = "",
+    limit: Annotated[int, Field(ge=1, le=60)] = 20,
+) -> FootageResult:
+    """Find moments in the user's own footage archive. Works from the index, also when the drive is not connected."""
+    with _Friendly():
+        settings, _ = _open()
+        archive = Archive(settings)
+        kinds = {"picture": "seen", "speech": "said", "file": "name"}
+        hits = [
+            FootageHit(
+                clip_id=m.clip.id,
+                title=m.clip.title,
+                categories=list(m.clip.categories),
+                file=m.clip.path,
+                file_seconds=round(m.clip.seconds, 1),
+                start=round(m.start, 1),
+                end=round(m.stop if m.kind != "file" else m.clip.seconds, 1),
+                found=kinds[m.kind],
+                text=m.text,
+            )
+            for m in archive.search(words, limit=limit, within=within)
+        ]
+        return FootageResult(hits=hits, note=_archive_note(archive.status()))
+
+
+@mcp.tool(annotations=READ)
+def look_at_footage(
+    clip_id: Annotated[str, Field(description="From search_footage", max_length=40)],
+    start: Annotated[float | None, Field(ge=0, description="Look closely from this second. Needs the drive")] = None,
+    end: Annotated[float | None, Field(gt=0, description="Until this second")] = None,
+) -> Image:
+    """Pictures of one archive file with their times: an overview from the index, or a closer look at one part."""
+    with _Friendly():
+        settings, _ = _open()
+        archive = Archive(settings)
+        clip = archive.get(clip_id)
+        if start is None and end is None:
+            sheets = archive.sheet_paths(clip)
+            if not sheets:
+                raise InputError("This file has not been looked at yet. Call index_footage.")
+            if len(sheets) == 1:
+                return Image(data=sheets[0].read_bytes(), format="jpeg")
+            start, end = 0.0, clip.seconds
+            times = [m.start for m in archive.moments(clip_id, "picture")]
+            times = [times[round(i * (len(times) - 1) / (SHEET - 1))] for i in range(SHEET)]
+        else:
+            start = min(start or 0.0, max(0.0, clip.seconds - 0.5))
+            end = min(end or clip.seconds, clip.seconds)
+            if end <= start:
+                raise InputError("end must be after start.")
+            times = [start + (end - start) * (i + 0.5) / 16 for i in range(16)]
+        with tempfile.TemporaryDirectory(prefix="vf-look-") as folder:
+            frames = shots.sample_frames(archive.file(clip_id), times, Path(folder), lambda: None)
+            sheet = Path(folder) / "sheet.jpg"
+            cell, columns = ((192, 342), 8) if clip.height > clip.width else ((384, 216), 4)
+            shots.contact_sheet([(f, f"{t:.1f}s") for f, t in zip(frames, times, strict=True)], sheet, columns=columns, cell=cell)
+            return Image(data=sheet.read_bytes(), format="jpeg")
+
+
+@mcp.tool(annotations=WRITE)
+def index_footage(
+    start: Annotated[bool, Field(description="False: only report how far the index is")] = True,
+    only: Annotated[str, Field(description="Only files whose folders or name contain all these words", max_length=300)] = "",
+    describe_pictures: Annotated[
+        bool, Field(description="Also describe the pictures, so they can be searched. Costs about $0.05 to $0.10 a film, or nothing with claude_code")
+    ] = False,
+    write_down_speech: Annotated[
+        bool, Field(description="Also write down speech of files without subtitles, with ElevenLabs: $0.20 per hour of footage")
+    ] = False,
+    max_usd: Annotated[float, Field(ge=0, description="The most this may spend, as agreed by the user")] = 0,
+) -> FootageStatus:
+    """Index the user's own footage folder in the background, or report progress. New and changed files only; the footage is never changed."""
+    with _Friendly():
+        settings, _ = _open()
+        archive = Archive(settings)
+        if start:
+            if settings.footage_dir is None:
+                raise InputError("The user must first set VF_FOOTAGE_DIR in the .env file to the folder that holds the footage.")
+            if max_usd > settings.max_daily_usd:
+                raise InputError(f"max_usd is above VF_MAX_DAILY_USD (${settings.max_daily_usd:.2f}) in the .env file.")
+            paid = write_down_speech or (describe_pictures and settings.llm_provider == "openrouter")
+            if paid and not max_usd:
+                raise InputError("This costs money. Ask the user how much it may spend, and pass that as max_usd.")
+            if not archive.status()["running"]:
+                start_indexing(settings, only, describe_pictures, write_down_speech, max_usd)
+        state = archive.status()
+        return FootageStatus(
+            files=state["files"],
+            hours=state["hours"],
+            looked_at=state["looked"],
+            with_speech=state["with_speech"],
+            with_described_pictures=state["described"],
+            unreadable=state["unreadable"],
+            indexing_now=state["running"] or start,
+            progress=state["progress"] or ("Starting" if start else _archive_note(state)),
+        )
 
 
 @mcp.tool(annotations={**READ, "openWorldHint": True})

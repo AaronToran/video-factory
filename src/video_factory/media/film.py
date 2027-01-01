@@ -15,6 +15,7 @@ from .shots import grab_frame
 MIN_SCENE = 0.7
 MAX_SCENE = 20.0
 _CUT_SCORE = 10  # scdet's own recommended threshold, 0-100
+_QUIET_CUT = 2
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,26 @@ def find_scenes(path: Path, tick: ff.Tick) -> list[Scene]:
     )  # fmt: skip
     cuts = [float(t) for t in re.findall(r"lavfi\.scd\.time: ([\d.]+)", log)]
     return _tidy(cuts, info.duration)
+
+
+def cuts_between(path: Path, start: float, end: float, tick: ff.Tick) -> list[float]:
+    """Camera cuts in one part of a film, without reading the rest of it."""
+    start = max(0.0, start)
+    log = ff.run(
+        [
+            *ff.source(path, "-ss", f"{start:.3f}", "-t", f"{max(0.5, end - start):.3f}"), "-map", "0:V:0", "-an", "-sn", "-dn",
+            "-vf", "scale=320:-2:flags=fast_bilinear,scdet=threshold=0", "-f", "null", "-",
+        ],
+        tick=tick, timeout=300 + 2 * (end - start),
+    )  # fmt: skip
+    frames = [(float(a), float(b)) for a, b in re.findall(r"lavfi\.scd\.score: ([\d.]+), lavfi\.scd\.time: ([\d.]+)", log)]
+    return [round(start + at, 3) for n, (_, at) in enumerate(frames) if _is_cut([score for score, _ in frames[max(0, n - 15) : n + 16]], min(n, 15))]
+
+
+def _is_cut(scores: list[float], here: int) -> bool:
+    """A big change; or a smaller one that stands out, as between two drawings on the same background."""
+    score, around = scores[here], sorted(scores[:here] + scores[here + 1 :])
+    return score >= _CUT_SCORE or (score >= _QUIET_CUT and bool(around) and score >= 10 * around[len(around) // 2] and score >= max(around))
 
 
 def _tidy(cuts: list[float], end: float) -> list[Scene]:

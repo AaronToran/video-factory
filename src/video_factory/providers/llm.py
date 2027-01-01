@@ -23,6 +23,7 @@ from .local import Tick, program, run_program
 MAX_OUTPUT_TOKENS = 64_000  # a script of 150 shots is about 40,000
 TIMEOUT = 1800
 IMAGE_SIDE = 1568
+WEB_SEARCHES = 8
 
 OnCost = Callable[[float], None]
 
@@ -36,11 +37,12 @@ def complete_json[M: BaseModel](
     images: Sequence[Path] = (),
     tick: Tick,
     on_cost: OnCost | None = None,
+    web: bool = False,
 ) -> M:
     """Return a valid `model_cls`. An invalid answer is sent back once, with its mistakes, to be corrected.
 
     on_cost gets the real price of each OpenRouter call. The `claude` command uses the plan that the user is
-    signed in with, so it reports nothing.
+    signed in with, so it reports nothing. `web` lets the model search the web before it answers.
     """
     if settings.mock:
         if not issubclass(model_cls, Script):
@@ -50,7 +52,7 @@ def complete_json[M: BaseModel](
     ask = _ask_claude if settings.llm_provider == "claude_code" else _ask_openrouter
     request = user
     for repair in (False, True):
-        answer = ask(settings, system, request, model_cls.__name__, schema, images, tick, on_cost)
+        answer = ask(settings, system, request, model_cls.__name__, schema, images, tick, on_cost, web)
         try:
             return model_cls.model_validate(answer if isinstance(answer, dict) else _parse(answer))
         except ValueError as error:  # includes pydantic's ValidationError
@@ -106,6 +108,7 @@ def _ask_openrouter(
     images: Sequence[Path],
     tick: Tick,
     on_cost: OnCost | None,
+    web: bool,
 ) -> str:
     content: Any = user
     if images:
@@ -117,6 +120,10 @@ def _ask_openrouter(
         "max_completion_tokens": MAX_OUTPUT_TOKENS,
         "response_format": {"type": "json_schema", "json_schema": {"name": name, "strict": True, "schema": schema}},
     }
+    if web:
+        # https://openrouter.ai/docs/guides/features/server-tools/web-search
+        limits = {"max_results": 5, "max_uses": WEB_SEARCHES, "max_total_results": 5 * WEB_SEARCHES}
+        body["tools"] = [{"type": "openrouter:web_search", "parameters": limits}]
     http = Http(settings)
     url = f"{OPENROUTER_BASE_URL}/chat/completions"
     try:
@@ -161,8 +168,9 @@ def _ask_claude(
     images: Sequence[Path],
     tick: Tick,
     on_cost: OnCost | None,
+    web: bool,
 ) -> dict | str:
-    """One answer from the `claude` command: no tools, no settings, no MCP servers, nothing saved.
+    """One answer from the `claude` command: no tools (web search if asked), no settings, no MCP servers, nothing saved.
 
     Always uses stream-json, because that is the input format that carries pictures.
     """
@@ -176,7 +184,9 @@ def _ask_claude(
     args = [program("claude", "Install Claude Code, or set VF_LLM_PROVIDER=openrouter in .env."), "-p"]
     args += ["--model", settings.claude_code_model, "--system-prompt", system]
     args += ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
-    args += ["--json-schema", json.dumps(schema), "--tools", "", "--strict-mcp-config"]
+    args += ["--json-schema", json.dumps(schema), "--tools", "WebSearch" if web else "", "--strict-mcp-config"]
+    if web:
+        args += ["--allowedTools", "WebSearch"]
     args += ["--setting-sources", "", "--no-session-persistence"]
     with tempfile.TemporaryDirectory(prefix="video-factory-") as empty:
         code, stdout, stderr = run_program(

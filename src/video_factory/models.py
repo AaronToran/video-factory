@@ -14,7 +14,7 @@ Mode = Literal["original", "film_commentary", "fan_crossover"]
 Quality = Literal["draft", "standard", "premium"]
 Aspect = Literal["9:16", "16:9", "1:1"]
 Visual = Literal["ai_video", "still", "motion_graphics", "explainer", "source_clip"]
-Visuals = Literal["auto", "explainer", "ai_video", "mixed", "stills", "motion_graphics"]
+Visuals = Literal["auto", "explainer", "ai_video", "mixed", "stills", "motion_graphics", "footage"]
 Slug = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,39}$")]
 
 SIZES: dict[str, tuple[int, int]] = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}
@@ -61,6 +61,9 @@ class Shot(Model):
     sfx: str = Field("", max_length=400, description="Sound effect to generate, or empty")
     on_screen_text: str = Field("", max_length=200)
     source_start: float | None = Field(None, ge=0, description="source_clip only: start second in the source")
+    source: str = Field(
+        "", max_length=40, description="source_clip only: id of a file in the footage archive. Empty: the film in source_media"
+    )
     transition: Literal["cut", "fade"] = "cut"
     continue_from_previous: bool = Field(False, description="Start from the last frame of the shot before")
 
@@ -135,10 +138,13 @@ class Brief(Model):
     lipsync: bool = Field(False, description="Try to match mouths to speech on single-speaker shots")
     music_file: str | None = Field(None, description="Absolute path to the user's own music, used instead")
     source_media: str | None = Field(None, description="Absolute path to a film file, for film_commentary")
+    footage_from: str = Field("", max_length=300, description="Use only archive files whose folders or name contain these words")
+    reference_media: str | None = Field(None, description="Absolute path to a video whose pacing and structure to follow")
+    research: Literal["auto", "on", "off"] = "auto"
     characters: list[Character] = Field(default_factory=list, max_length=12)
     rights_note: str = Field("", max_length=500, description="Why the user may use this material")
 
-    @field_validator("source_media", "music_file")
+    @field_validator("source_media", "music_file", "reference_media")
     @classmethod
     def _no_url(cls, value: str | None) -> str | None:
         if value and re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", value):
@@ -170,6 +176,38 @@ class Estimate(Model):
     notes: list[str] = Field(default_factory=list)
 
 
+class Fact(Model):
+    fact: str = Field(min_length=1, max_length=600)
+    source: str = Field(max_length=200, description="Name of the page or organisation")
+    url: str = Field(max_length=1000)
+
+
+class Research(Model):
+    """What was found on the web before the script was written."""
+
+    states_facts: bool = Field(description="False for a story, joke, fight or mood piece that claims nothing about the real world")
+    facts: list[Fact] = Field(default_factory=list, max_length=40)
+    beware: list[str] = Field(default_factory=list, max_length=10, description="Common mistakes and points on which sources disagree")
+
+
+class Beat(Model):
+    start: float = Field(ge=0)
+    end: float = Field(ge=0)
+    does: str = Field(max_length=500, description="What this part does for the viewer and how, without naming its subject")
+
+
+class Recipe(Model):
+    """How a video the user likes is built, so that another subject can be told the same way."""
+
+    hook: str = Field(max_length=600)
+    beats: list[Beat] = Field(min_length=1, max_length=30)
+    look: str = Field(max_length=1200, description="Kind of pictures, framing, colour, movement")
+    words: str = Field(max_length=800, description="Who speaks, to whom, tone, sentence length, and how words relate to pictures")
+    text_on_screen: str = Field("", max_length=500)
+    sound: str = Field("", max_length=500)
+    ending: str = Field(max_length=500)
+
+
 Status = Literal["planning", "awaiting_approval", "rendering", "done", "failed", "cancelled"]
 
 
@@ -192,6 +230,9 @@ class Project(Model):
     takes: dict[str, int] = Field(default_factory=dict)
     # Shot id -> (planned seconds, final seconds) once rendered, so that changing one shot leaves the others alone.
     lengths: dict[str, tuple[float, float]] = Field(default_factory=dict)
+    research: Research | None = None
+    # What the last look at the finished video found and did.
+    quality: list[str] = Field(default_factory=list)
     # Practice projects stay practice, whichever worker picks them up.
     mock: bool = False
     output: str | None = None

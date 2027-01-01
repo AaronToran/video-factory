@@ -41,6 +41,24 @@ def ensure_worker(settings: Settings, store: Store) -> None:
             )
 
 
+def start_indexing(settings: Settings, only: str, describe: bool, transcribe: bool, usd: float) -> None:
+    """Index the footage in a process of its own. It takes a lock, so a second one leaves at once."""
+    command = [sys.executable, "-m", "video_factory.cli", "index", f"--only={only}", f"--spend={usd}"]
+    command += ["--describe"] * describe + ["--transcribe"] * transcribe
+    if sys.platform == "darwin" and (caffeinate := shutil.which("caffeinate")):
+        command = [caffeinate, "-i", *command]
+    with open(settings.data_dir / "footage-index.log", "wb") as out:
+        subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=out,
+            stderr=out,
+            start_new_session=True,
+            close_fds=True,
+            env={**os.environ, "VF_DATA_DIR": str(settings.data_dir)},
+        )
+
+
 def run_job(settings: Settings, store: Store, job: dict) -> None:
     job_id, project_id = job["id"], job["project_id"]
     stop, finished = threading.Event(), threading.Event()
