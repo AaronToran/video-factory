@@ -5,7 +5,7 @@ import json
 import pytest
 
 from video_factory.config import load_settings
-from video_factory.errors import BudgetError, Cancelled, ProviderError
+from video_factory.errors import BudgetError, Cancelled, MediaError, ProviderError
 from video_factory.models import Brief, Character, Line, Script, Shot
 from video_factory.pipeline import Studio
 from video_factory.providers import images, llm, mock, video
@@ -197,3 +197,90 @@ def test_practice_project_stays_practice(studio):
     st.store.update(st.p.id, lambda p: setattr(p, "mock", True))
     assert studio().s.mock is True
     assert json.loads(studio().p.model_dump_json())["mock"] is True
+
+
+# --- explainer scenes
+class Artist:
+    """Stands in for the scene writer and the renderer. Each answer is the remarks of one try, or an error."""
+
+    def __init__(self, monkeypatch, *answers):
+        from video_factory import explainer
+        from video_factory.pipeline import ExplainerScene
+
+        self.answers, self.asked, self.drawn = list(answers), [], 0
+
+        def write(s, system, user, model, **k):
+            k["on_cost"](0.1)
+            self.asked.append(user)
+            return ExplainerScene(script=f"// try {len(self.asked)}") if model is ExplainerScene else model(html="bad")
+
+        def render(script, out, **k):
+            answer = self.answers[self.drawn]
+            self.drawn += 1
+            if isinstance(answer, Exception):
+                raise answer
+            out.write_text(script)
+            return answer
+
+        monkeypatch.setattr(llm, "complete_json", write)
+        monkeypatch.setattr(explainer, "check_script", lambda script: [])
+        monkeypatch.setattr(explainer, "render", render)
+
+
+@pytest.fixture
+def explained(studio):
+    def change(p):
+        p.script.shots = [p.script.shots[0].model_copy(update={"visual": "explainer", "motion": "it turns"})]
+        p.script.explainer_style = "exploded-3d"
+
+    st = studio()
+    st.store.update(st.p.id, change)
+    return studio
+
+
+def draw(st):
+    seconds = st.shot_seconds()
+    shot, out = st.script.shots[0], next(iter(st.raw_paths(seconds).values()))
+    st.make_shot(shot, seconds[shot.id], None, None, out, [])
+    return out
+
+
+def test_explainer_scene_is_redrawn_with_its_faults(explained, monkeypatch):
+    artist = Artist(monkeypatch, MediaError("x is not defined"), ["two words overlap"], [])
+    assert draw(explained()).read_text() == "// try 3"
+    assert "x is not defined" in artist.asked[1] and "// try 1" in artist.asked[1] and "two words overlap" in artist.asked[2]
+    assert "word word" in artist.asked[0], "the scene writer hears the narration"
+    draw(explained())
+    assert len(artist.asked) == 3, "a finished scene is not made again"
+
+
+def test_explainer_scene_with_a_small_fault_beats_none(explained, monkeypatch):
+    Artist(monkeypatch, ["a"], ["b"], MediaError("broken"))
+    st = explained()
+    out = draw(st)
+    assert out.read_text() == "// try 2" and not list(out.parent.glob("tmp-*"))
+
+
+def test_no_money_for_another_try_keeps_the_scene(explained, monkeypatch):
+    from video_factory.pipeline import EXPLAINER_USD
+
+    artist = Artist(monkeypatch, ["a"], [])
+    st = explained()
+    st.store.update(st.p.id, lambda p: setattr(p, "approved_usd", EXPLAINER_USD))
+    assert draw(explained()).read_text() == "// try 1" and len(artist.asked) == 1
+
+
+def test_explainer_scene_that_never_works_becomes_a_simpler_one(explained, monkeypatch):
+    Artist(monkeypatch, *[MediaError("broken")] * 3)
+    st = explained()
+    drawn = []
+    monkeypatch.setattr(Studio, "make_motion", lambda self, shot, seconds, out: drawn.append(shot.id))
+    draw(st)
+    assert drawn == ["s0"] and "simpler drawing" in " ".join(st.store.get(st.p.id).warnings)
+
+
+def test_estimate_has_explainer_scenes_and_no_video(explained):
+    from video_factory.pipeline import EXPLAINER_USD
+
+    lines = {x.item: x.usd for x in explained().estimate().lines}
+    assert lines["Explainer scenes"] == EXPLAINER_USD and "Video" not in lines and "Pictures" not in lines

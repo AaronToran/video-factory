@@ -155,15 +155,17 @@ _BANNED_TAGS = {
     "animatemotion": "SVG <animateMotion>; use CSS @keyframes or renderAt(t)",
 }  # fmt: skip
 _URL_ATTRS = {"src", "href", "xlink:href", "srcset", "poster", "data", "action", "formaction", "background", "ping"}
-_SCRIPT_RULES: tuple[tuple[str, str], ...] = (
+SCRIPT_RULES: tuple[tuple[str, str], ...] = (
     (r"\bMath\s*\.\s*random\b", "Math.random gives a different picture on each render; use a seeded generator"),
-    (r"\bDate\s*\.\s*now\b|\bnew\s+Date\b|\bperformance\s*\.\s*now\b", "the clock (Date, performance.now) is not video time; use e.detail.time from hf-seek"),
-    (r"\bset(?:Timeout|Interval)\s*\(", "setTimeout/setInterval do not follow video time; compute the state from t in renderAt(t)"),
-    (r"\brequestAnimationFrame\b", "requestAnimationFrame does not follow video time; draw from the hf-seek event"),
+    (r"\bDate\s*\.\s*now\b|\bnew\s+Date\b|\bperformance\s*\.\s*now\b", "the clock (Date, performance.now) is not video time; use only the scene time t"),
+    (r"\bset(?:Timeout|Interval)\s*\(", "setTimeout/setInterval do not follow video time; compute the state from the scene time t"),
+    (r"\brequestAnimationFrame\b", "requestAnimationFrame does not follow video time; draw only from the scene time t"),
     (r"\bgetRandomValues\b|\brandomUUID\b", "crypto random numbers are not repeatable; use a seeded generator"),
     (r"\bfetch\s*\(|\bXMLHttpRequest\b|\bWebSocket\b|\bEventSource\b|\bsendBeacon\b|\bRTCPeerConnection\b|\bWebTransport\b", "network calls are not available; everything must be inside the document"),
-    (r"\bimport\s*\(|\bimportScripts\b|^\s*import\s+[\w{*\"']|\bWorker\s*\(", "imports and workers are not available; write all code inline"),
     (r"\beval\s*\(|\bnew\s+Function\b", "eval and new Function are blocked"),
+)  # fmt: skip
+_INLINE_RULES: tuple[tuple[str, str], ...] = (
+    (r"\bimport\s*\(|\bimportScripts\b|^\s*import\s+[\w{*\"']|\bWorker\s*\(", "imports and workers are not available; write all code inline"),
     (r"\bgsap\b|\bTHREE\s*\.|\banime\s*\(", "GSAP, Three.js and other libraries are not available; use CSS @keyframes or renderAt(t)"),
 )  # fmt: skip
 
@@ -288,7 +290,7 @@ def check_html(html: str) -> list[str]:
         problems.append("Infinite CSS animations are not allowed; give a finite iteration count that covers the scene.")
     if re.search(r"(?<![\w-])transition(?:-\w+)*\s*:(?!\s*none)", css, re.IGNORECASE):
         problems.append("CSS transitions do not follow video time; use @keyframes or renderAt(t).")
-    for pattern, message in _SCRIPT_RULES:
+    for pattern, message in (*SCRIPT_RULES, *_INLINE_RULES):
         if re.search(pattern, js, re.MULTILINE):
             problems.append(f"In the script: {message}.")
     links = re.findall(r"\b(?:https?|wss?|file)://[^\s\"'`<>)]+", css + "\n" + js, re.IGNORECASE)
@@ -503,10 +505,18 @@ def render(
         raise InputError(f"An animated scene must last between 0.1 and {MAX_SECONDS:g} seconds.")
     if problems := check_html(html):
         raise MediaError("The animated scene cannot be rendered: " + " ".join(problems))
-    _render(html, Path(out), tuple(size), round(seconds * FPS), tick)
+    render_page(html, Path(out), tuple(size), round(seconds * FPS), tick, {})
 
 
-def _render(html: str, out: Path, size: tuple[int, int], frames: int, tick: Callable[[], None]) -> None:
+def render_page(
+    html: str,
+    out: Path,
+    size: tuple[int, int],
+    frames: int,
+    tick: Callable[[], None],
+    files: dict[str, str | Path],
+) -> list[str]:
+    """Render a page, with the files it loads (given as text or as a file to copy). Returns its layout remarks."""
     node, ffmpeg, ffprobe, chrome = shutil.which("node"), shutil.which("ffmpeg"), shutil.which("ffprobe"), _find_chrome()
     if not (node and ffmpeg and ffprobe and chrome):
         raise ConfigError(available() or "A program needed for animated scenes is missing.")
@@ -518,6 +528,13 @@ def _render(html: str, out: Path, size: tuple[int, int], frames: int, tick: Call
         for name in ("project", "home", "tmp", "ports"):
             (work / name).mkdir()
         (work / "project" / "index.html").write_text(_prepare(html, size, frames), encoding="utf-8")
+        for name, content in files.items():
+            target = work / "project" / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, Path):
+                shutil.copyfile(content, target)
+            else:
+                target.write_text(content, encoding="utf-8")
         launcher = work / "chrome-headless-shell"
         launcher.write_text(
             f'#!/bin/sh\nexec {shlex.quote(str(chrome))} "$@" '
@@ -533,7 +550,9 @@ def _render(html: str, out: Path, size: tuple[int, int], frames: int, tick: Call
         if sys.platform == "darwin":
             args.append("--browser-gpu")
         code, log = _run(args, work, _environment(work, [node, ffmpeg, ffprobe]), tick, 120 + 30 * frames / FPS)
-        errors = _page_errors(log)
+        found = _page_errors(log)
+        remarks = [line.removeprefix("VF-LAYOUT ") for line in found if line.startswith("VF-LAYOUT ")]
+        errors = [line.removeprefix("VF-SCENE ") for line in found if not line.startswith("VF-LAYOUT ")]
         if code != 0 or not (work / "out.mp4").is_file():
             detail = f" Script errors: {' | '.join(errors[:5])}" if errors else ""
             raise MediaError(f"The animated scene could not be rendered: {_failure(log, work)}{detail}")
@@ -543,6 +562,7 @@ def _render(html: str, out: Path, size: tuple[int, int], frames: int, tick: Call
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(work / "out.mp4", partial)
         os.replace(partial, out)
+        return remarks
     finally:
         partial.unlink(missing_ok=True)
         shutil.rmtree(work, ignore_errors=True)

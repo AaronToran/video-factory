@@ -13,7 +13,8 @@ from .config import MAX_DURATION_SECONDS
 Mode = Literal["original", "film_commentary", "fan_crossover"]
 Quality = Literal["draft", "standard", "premium"]
 Aspect = Literal["9:16", "16:9", "1:1"]
-Visual = Literal["ai_video", "still", "motion_graphics", "source_clip"]
+Visual = Literal["ai_video", "still", "motion_graphics", "explainer", "source_clip"]
+Visuals = Literal["auto", "explainer", "ai_video", "mixed", "stills", "motion_graphics"]
 Slug = Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,39}$")]
 
 SIZES: dict[str, tuple[int, int]] = {"9:16": (1080, 1920), "16:9": (1920, 1080), "1:1": (1080, 1080)}
@@ -77,6 +78,9 @@ class Script(Model):
     logline: str = Field("", max_length=600)
     style: str = Field("", max_length=1500, description="Look applied to every picture")
     music: str = Field("", max_length=1500, description="Music brief, or empty for none")
+    explainer_style: str = Field(
+        "", max_length=60, description="Only for a video that explains a topic: the style its explainer shots are drawn in"
+    )
     characters: list[Character] = Field(default_factory=list, max_length=12)
     shots: list[Shot] = Field(min_length=1, max_length=400)
     description: str = Field("", max_length=3000, description="Caption for the upload page")
@@ -123,7 +127,9 @@ class Brief(Model):
         "elevenlabs", description="'caller': the calling AI records the lines itself and sends them in"
     )
     voice_settings: VoiceSettings = Field(default_factory=VoiceSettings)
-    visuals: Literal["ai_video", "mixed", "stills", "motion_graphics"] = "mixed"
+    visuals: Visuals = Field(
+        "auto", description="auto: explainer when the video explains a topic, otherwise mixed"
+    )
     captions: bool = True
     speech: bool = Field(True, description="False for a video with no spoken words")
     lipsync: bool = Field(False, description="Try to match mouths to speech on single-speaker shots")

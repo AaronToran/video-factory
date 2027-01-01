@@ -21,7 +21,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from . import motion, planner
+from . import explainer, motion, planner
 from .config import MAX_DURATION_SECONDS, Settings
 from .errors import (
     BudgetError,
@@ -41,6 +41,7 @@ from .styles import resolve_style
 
 PLANNING = ("script writing", "film transcript")
 SCENE_USD = 0.20
+EXPLAINER_USD = 0.35
 LLM_CALL_USD = 0.40
 LINE_GAP = 0.15
 KEY_LIFETIME_SECONDS = 23 * 3600  # OpenRouter recognises a repeated order for 24 hours
@@ -52,6 +53,10 @@ Stage = Callable[[str, float], None]
 
 class MotionScene(Model):
     html: str
+
+
+class ExplainerScene(Model):
+    script: str
 
 
 def digest(*parts: Any) -> str:
@@ -203,7 +208,7 @@ class Studio:
         return video.get_model(self.s, self.p.video_model)
 
     def max_ai_seconds(self) -> float:
-        if self.brief.visuals in ("stills", "motion_graphics"):
+        if self.brief.visuals in ("stills", "motion_graphics", "explainer"):
             return 10.0
         return float(min(15, max(self.video_model().durations or [10])))
 
@@ -321,19 +326,24 @@ class Studio:
         shutil.rmtree(drafts, ignore_errors=True)
 
     def _write(self, instructions: str | None, footage: planner.Film | None, ask: planner.Ask) -> Script:
-
+        brief = self.brief
+        if planner.explains(brief) is not False and not self.s.mock and (reason := explainer.available(self.s)):
+            if brief.visuals == "explainer":
+                raise ConfigError(reason)
+            brief = brief.model_copy(update={"visuals": "mixed"})
+            self.warn(f"Explainer scenes are switched off on this computer. {reason}")
         if instructions:
             return planner.revise_script(
                 self.script,
                 instructions,
-                self.brief,
+                brief,
                 max_ai=self.max_ai_seconds(),
                 film=footage,
                 voices=self.voices(),
                 ask=ask,
             )
         return planner.write_script(
-            self.brief,
+            brief,
             max_ai=self.max_ai_seconds(),
             film=footage,
             voices=self.voices(),
@@ -547,6 +557,21 @@ class Studio:
                         take,
                         self.mark,
                     )
+                elif shot.visual == "explainer":
+                    key = digest(
+                        explainer.ENGINE,
+                        self.script.explainer_style,
+                        shot.prompt,
+                        shot.motion,
+                        shot.on_screen_text,
+                        self.script.style,
+                        voices.get(shot.id, []),  # its steps follow the spoken words
+                        self.brief.captions,
+                        length,
+                        self.size,
+                        take,
+                        self.mark,
+                    )
                 elif shot.visual == "still":
                     key = digest("still", self.picture_path(shot).name, shot.motion, length, self.size)
                 else:
@@ -638,6 +663,15 @@ class Studio:
                     item="Code-drawn scenes",
                     usd=graphics * SCENE_USD,
                     detail=f"{graphics} scenes written by the script model",
+                )
+            )
+        explained = sum(s.visual == "explainer" for s in todo)
+        if explained and self.s.llm_provider == "openrouter":
+            lines.append(
+                CostLine(
+                    item="Explainer scenes",
+                    usd=explained * EXPLAINER_USD,
+                    detail=f"{explained} scenes written by the script model",
                 )
             )
         if self.has_sound_service():
@@ -1008,6 +1042,86 @@ class Studio:
         plain = shot.model_copy(update={"characters": []})
         shots.still(self.make_picture(plain), out, size=self.size, seconds=seconds, move="in", tick=self.tick)
 
+    def _spoken(self, shot: Shot) -> str:
+        """What is said during a shot, a few words at a time, each with its second."""
+        rows, at = [], 0.0
+        for v in self.voice_lines():
+            if v.shot_id != shot.id:
+                continue
+            if not v.ready:
+                return " ".join(line.text for line in shot.lines)
+            data = json.loads(v.words_path.read_text())
+            words = data["words"]
+            for i in range(0, len(words), 4):
+                rows.append(f"[{at + words[i]['start']:.1f}] {' '.join(w['text'] for w in words[i : i + 4])}")
+            at += data["seconds"] + LINE_GAP
+        return "\n".join(rows)
+
+    def make_explainer(self, shot: Shot, seconds: float, out: Path) -> None:
+        if self.s.mock:
+            self.make_motion(shot, seconds, out)
+            return
+        width, height = self.size
+        script, captions = self.script, self.brief.captions
+        place = [s.id for s in script.shots].index(shot.id)
+        around = [
+            f"{name}: {script.shots[i].prompt[:500]}"
+            for name, i in (("Scene before", place - 1), ("Scene after", place + 1))
+            if 0 <= i < len(script.shots)
+        ]
+        user = (
+            f"Film: {script.title}. This is scene {place + 1} of {len(script.shots)}.\n"
+            f"Frame: {width}x{height}. Words only within {explainer.safe_box(self.size, captions)}. Length: {seconds:.3f} seconds.\n"
+            f"Scene: {shot.prompt}\nSteps and camera: {shot.motion}\nMain words to show: {shot.on_screen_text or 'none'}\n"
+            f"Look of the whole film: {script.style or 'as in the style notes'}\n"
+            f"Narration, with the second at which each part is spoken:\n{self._spoken(shot) or '(none)'}\n"
+            + ("\n".join(around) + "\n(only so that yours fits between them)" if around else "")
+        )
+        problem, faults = "", ["no scene was written"]
+        kept = out.with_name(f"tmp-{out.name}")
+        usable = False
+        try:
+            for _ in range(3):
+                self.tick()
+                try:
+                    scene = self.ask(
+                        explainer.guide(script.explainer_style),
+                        user + problem,
+                        ExplainerScene,
+                        [],
+                        item=f"drawing {shot.id}",
+                        usd=EXPLAINER_USD,
+                    )
+                except (BudgetError, ProviderError):
+                    if usable:
+                        break  # the scene that is there is good enough
+                    raise
+                faults = explainer.check_script(scene.script)
+                if not faults:
+                    try:
+                        with self._motion_lock:
+                            faults = explainer.render(
+                                scene.script, kept, size=self.size, seconds=seconds, captions=captions, tick=self.tick
+                            )
+                        usable = True
+                        if not faults:
+                            break
+                    except MediaError as e:
+                        faults = [str(e)]
+                problem = (
+                    "\n\nThis was your last attempt:\n<script>\n"
+                    + scene.script[:60_000]
+                    + "\n</script>\nFix these problems, keep what is good, and return the whole module again:\n- "
+                    + "\n- ".join(faults)
+                )
+            if usable:
+                _publish(kept, out)
+                return
+        finally:
+            kept.unlink(missing_ok=True)
+        self.warn(f"Shot {shot.id} is a simpler drawing because its explainer scene did not work: {'; '.join(faults)[:300]}")
+        self.make_motion(shot, seconds, out)
+
     def make_shot(
         self,
         shot: Shot,
@@ -1034,6 +1148,8 @@ class Studio:
             )
         elif shot.visual == "motion_graphics":
             self.make_motion(shot, seconds, out)
+        elif shot.visual == "explainer":
+            self.make_explainer(shot, seconds, out)
         elif shot.visual == "still":
             shots.still(
                 self.make_picture(shot),
@@ -1170,7 +1286,7 @@ class Studio:
         titles = [
             (starts[s.id], starts[s.id] + min(seconds[s.id], 4.0), s.on_screen_text)
             for s in script.shots
-            if s.on_screen_text and s.visual != "motion_graphics"
+            if s.on_screen_text and s.visual not in ("motion_graphics", "explainer")
         ]
         shown = words if self.brief.captions else []
         if shown or titles:

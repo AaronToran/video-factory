@@ -8,6 +8,7 @@ and gives back one MP4 file.
 |---|---|---|
 | A new short, story, anime or drama | `original` | Everything is invented from your idea |
 | Voice-over on film clips | `film_commentary` | It studies a film file on your computer, picks clips, writes the narration and cuts it together |
+| A video that explains a topic | `original` | Chosen by itself when the idea is to explain something: narrated 2D and 3D animation drawn by code, with no picture or video cost |
 | A "what if" crossover | `fan_crossover` | A new scene with characters from different shows or films |
 
 ## Set up
@@ -96,10 +97,14 @@ lower qualities are scaled up.
 
 | `visuals` | What you get | Compared with `mixed` |
 |---|---|---|
-| `mixed` (default) | Mostly animation, with some stills under a moving camera and some code-drawn scenes | |
+| `auto` (default) | `explainer` if the video explains a topic, otherwise `mixed` | |
+| `explainer` | Animated 2D and 3D explanations drawn by code | about $0.35 a scene of 8 to 20 seconds, free with `claude_code` |
+| `mixed` | Mostly animation, with some stills under a moving camera and some code-drawn scenes | |
 | `ai_video` | Every shot animated | about 25% more |
 | `stills` | Pictures with camera moves | far less, about $0.06 for each picture |
 | `motion_graphics` | Animated diagrams, titles and simple cartoons drawn by code | about $0.20 a scene, free with `claude_code` |
+
+See [Videos that explain a topic](#videos-that-explain-a-topic) for how `auto` decides.
 
 Prices change, so trust the estimate your AI shows you over this table.
 
@@ -153,6 +158,21 @@ Making a video takes minutes to hours, so `create_video` and `render_video` retu
 background, even when your AI disconnects. Your AI asks `get_video` how far it is; the answer always includes `next_step`.
 Keep the computer on and awake. On a Mac, the factory prevents idle sleep while it works, but closing a laptop's lid pauses it.
 
+## Videos that explain a topic
+
+Ask how something works, why something happens, or for the history or the numbers behind something, and the script writer makes an
+explainer instead of a story: a narrator, and scenes that show the idea step by step, timed to the spoken words. Stories,
+fights, dramas and film commentary are made as before.
+
+- The scenes use the engine and 55 of the styles of [explainer-video](https://github.com/doorlessai/explainer-video): machine
+  cutaways, space, cells, maps and battles, charts, economics, stick figures, paper cut-outs and more. The writer picks the
+  style that fits the topic. To choose one, give its name as `style`; `check_setup` lists them under `explainer_styles`.
+- To force it, pass `visuals: "explainer"`. To keep it out, pass any other `visuals`, such as `"mixed"`.
+- In your own script, give a shot `"visual": "explainer"` and, if you like, set the script's `explainer_style`.
+- Each scene is checked for script errors, and for words that overlap, leave the frame or sit under the captions. Faults go back
+  to the scene writer, up to two times. If a scene never works, a simpler drawing takes its place and a warning says so.
+- The facts come from the language model, so check them before you publish.
+
 ## Your AI's own voice
 
 1. `create_video` with `voice_source: "caller"`.
@@ -192,6 +212,7 @@ default model, Eleven v4, ignores `style` and `speed`.
 
 - "Make a 60 second vertical anime: a lighthouse keeper befriends a storm. Spend up to $10."
 - "Make a 2 minute what-if: a famous detective meets a famous vampire, noir style, 16:9. Show me the script and price first."
+- "Explain why noise-cancelling headphones go quiet, in 40 seconds, 16:9."
 - "Take /path/to/film.mp4 and make a 90 second commentary on why the ending works." A `.srt` file with the same name
   beside the film is used if there is one. Otherwise ElevenLabs writes down the speech, for $0.20 per hour of film.
 
@@ -209,7 +230,17 @@ Files are in `data/projects/<project_id>/output/`: the video, and `description.t
 - **Rights.** Private watching is one thing; posting is another. Crossovers and film clips use other people's work, sites scan for
   it, and a posted video can be taken down or cost you the channel.
 
+## Work by others
+
+`third_party/explainer-video` holds part of [explainer-video](https://github.com/doorlessai/explainer-video) by Crazy Mei, unchanged, under
+the MIT license in that folder. Scenes are drawn with [three.js](https://threejs.org) (MIT) and rendered with
+[HyperFrames](https://github.com/heygen-com/hyperframes) (Apache 2.0), which npm installs. The scene styles are studies of well-known
+looks; the channels named in them have no connection with this project.
+
 ## If something goes wrong
+
+After an update, run `uv sync` and `npm ci --ignore-scripts --prefix motion` again.
+
 
 `uv run video-factory check` says what is missing. Logs are `data/worker-plan.log` and `data/worker-render.log`. To run the tests:
 

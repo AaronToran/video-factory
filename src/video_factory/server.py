@@ -14,7 +14,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.utilities.types import Image
 from pydantic import Field, ValidationError
 
-from . import __version__, motion
+from . import __version__, explainer, motion
 from .config import Settings, load_settings
 from .errors import FactoryError, InputError
 from .media import film, shots
@@ -28,6 +28,7 @@ from .models import (
     Project,
     Quality,
     Script,
+    Visuals,
     VoiceSettings,
     Word,
 )
@@ -51,6 +52,11 @@ Never choose a spending limit yourself.
 Using your own voice
 Pass voice_source="caller" to create_video. Once the script is ready call get_voice_script, record every line, and send
 them with submit_voice. Rendering starts after the last line if auto_approve_usd was set.
+
+Explaining a topic
+Videos that explain something (how, why, what, the history of) are made of animated explainer scenes by themselves, with no
+picture or video cost. For a script of your own, give those shots visual "explainer", and set explainer_style to an id from
+check_setup if you have a preference. visuals="ai_video" or "mixed" keeps explainer scenes out.
 
 After a render, look_at_video shows you frames. Fix one shot with redo_shot, or anything else with change_script; only
 the changed pieces are made and paid for again. Finished pieces are never bought twice."""
@@ -94,6 +100,7 @@ class SetupReport(Model):
     video_models: dict[str, str]
     spending_limits_usd: dict[str, float]
     styles: list[str]
+    explainer_styles: dict[str, str]
     videos_folder: str
 
 
@@ -267,6 +274,9 @@ def check_setup() -> SetupReport:
                 )
         reason = motion.available(s)
         need(reason is None, "Code-drawn scenes", "Free animated diagrams, titles and cartoons", reason or "")
+        if reason is None:
+            reason = explainer.available(s)
+            need(reason is None, "Explainer scenes", "Free animated videos that explain a topic", reason or "")
         blocking = {"OPENROUTER_API_KEY"}
         return SetupReport(
             ready=not any(m.what in blocking for m in missing),
@@ -280,6 +290,7 @@ def check_setup() -> SetupReport:
             },
             spending_limits_usd={"per_project": s.max_project_usd, "per_day": s.max_daily_usd},
             styles=sorted(STYLES),
+            explainer_styles={s.id: f"{s.title}: {', '.join(s.best_for)}" for s in explainer.styles().values()},
             videos_folder=str(s.data_dir / "projects"),
         )
 
@@ -309,7 +320,7 @@ def create_video(
         ),
     ] = "standard",
     style: Annotated[
-        str, Field(description="A style name from check_setup, or a description of the look", max_length=1500)
+        str, Field(description="A style name from check_setup (styles or explainer_styles), or a description of the look", max_length=1500)
     ] = "",
     music: Annotated[
         str,
@@ -333,11 +344,11 @@ def create_video(
     speech: Annotated[bool, Field(description="False for a video without spoken words")] = True,
     captions: bool = True,
     visuals: Annotated[
-        Literal["ai_video", "mixed", "stills", "motion_graphics"],
+        Visuals,
         Field(
-            description="ai_video: all moving footage. mixed: cheaper blend. stills: pictures with camera moves. motion_graphics: drawn by code, no picture or video cost"
+            description="auto: when the video explains a topic (how, why, what, history of), animated explainer scenes drawn by code; otherwise mixed. explainer: always explainer scenes, no picture or video cost. ai_video: all moving footage. mixed: cheaper blend. stills: pictures with camera moves. motion_graphics: drawn by code, no picture or video cost"
         ),
-    ] = "mixed",
+    ] = "auto",
     lipsync: Annotated[
         bool, Field(description="Experimental: match mouths to speech on shots with one speaking character")
     ] = False,

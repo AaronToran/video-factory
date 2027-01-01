@@ -314,7 +314,7 @@ def test_page_is_isolated(tmp_path, monkeypatch, listener, page, policy):
     monkeypatch.setattr(tempfile, "tempdir", str(base))
     out = tmp_path / "out.mp4"
     try:
-        motion._render(page(listener.port, secret), out, (1080, 1920), 30, lambda: None)
+        motion.render_page(page(listener.port, secret), out, (1080, 1920), 30, lambda: None, {})
     except MediaError as error:
         assert str(secret) not in str(error)
     time.sleep(0.5)
