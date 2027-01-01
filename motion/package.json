@@ -1,0 +1,14 @@
+{
+  "name": "video-factory-motion",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pinned HyperFrames renderer used by src/video_factory/motion.py. Install with: npm ci --ignore-scripts",
+  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "dependencies": {
+    "hyperframes": "0.10.82",
+    "three": "0.170.0"
+  }
+}
