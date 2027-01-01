@@ -45,7 +45,7 @@ class Settings:
     llm_model: str = "anthropic/claude-sonnet-5.6"
     claude_code_model: str = "sonnet"
     video_model_draft: str = "openrelay/wan-2.2-i2v"
-    video_model_standard: str = "alibaba/happywan"
+    video_model_standard: str = "meta/muse-video-2"
     video_model_premium: str = "alibaba/happywan"
     image_model: str = "google/gemini-nano-banana-3"
     tts_model: str = "eleven_v4"

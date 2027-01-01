@@ -148,6 +148,6 @@ def test_project_id_cannot_leave_the_folder(tmp_path, bad):
         Store(tmp_path).project_dir(bad)
 
 
-def test_finished_videos_are_made_at_1080p_by_default(tmp_path):
+def test_default_video_model(tmp_path):
     settings, quality = Settings(data_dir=tmp_path), Brief(idea="a storm").quality
-    assert (settings.video_model(quality), RESOLUTION[quality]) == ("alibaba/happywan", "1080p")
+    assert (settings.video_model(quality), RESOLUTION[quality]) == ("meta/muse-video-2", "720p")

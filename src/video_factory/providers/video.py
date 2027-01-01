@@ -35,6 +35,8 @@ POLL_SECONDS = 12.0
 MAX_WAIT_SECONDS = 90 * 60
 MAX_REFERENCES = 3  # the catalogue does not publish limits; three is accepted by the models that take references
 MAX_AUDIO_BYTES = 10_000_000
+# For models that take a picture only as a guide, such as meta/muse-video-2, and not as an exact first frame.
+OPENING = "The video opens exactly on the first reference picture, with the same framing, people and setting, and moves on from there.\n"
 # https://openrouter.ai/docs/api_reference/videos.md, "Reference URLs": the only models that take sound as a data URL.
 LIPSYNC_MODELS = ("heygen/heygen-video-1", "heygen/heygen-avatar-6", "heygen/heygen-avatar-6-turbo")
 
@@ -331,6 +333,8 @@ def _openrouter_body(model: VideoModel, request: VideoRequest) -> dict:
         references.append({"type": "audio_url", "audio_url": {"url": _audio_url(request.audio)}})
     if references:
         body["input_references"] = references
+    if request.first_frame and pictures and not request.audio:
+        body["prompt"] = OPENING + request.prompt
     return body
 
 

@@ -39,7 +39,9 @@ def video_models() -> list[VideoModel]:
     wan = {"duration_seconds_480p": "0.05", "duration_seconds_720p": "0.1", "duration_seconds_1080p": "0.2"}
     seedance = {"video_tokens": "0.0000117", "video_tokens_1080p": "0.0000128"}
     heygen = {"duration_seconds_480p": "0.02", "duration_seconds_768p": "0.035", "duration_seconds_1080p": "0.075"}
+    muse = {"video_output_seconds_720p": "0.08"}
     return [
+        VideoModel("meta/muse-video-2", seconds[2:], ("720p",), frames=(), skus=muse, **common | {"seed": False}),
         VideoModel("alibaba/happywan", seconds, ("480p", "720p", "1080p"), frames=both, skus=wan, audio_toggle=True, **common),
         VideoModel("alibaba/wan-3.0", seconds, ("480p", "720p", "1080p"), frames=both, skus=wan, audio_toggle=True, **common),
         VideoModel("bytedance/seedance-2.6", seconds[2:], ("720p", "1080p"), frames=both, skus=seedance, audio_toggle=True, **common),

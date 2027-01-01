@@ -154,6 +154,7 @@ def test_last_frame_is_left_out_when_not_advertised(server, settings, picture):
 def test_first_frame_becomes_a_reference_when_frames_are_not_supported(server, settings, picture):
     _, body = submitted(server, settings, ask("meta/muse-video-2", first_frame=picture))
     assert len(body["input_references"]) == 1 and "frame_images" not in body
+    assert body["prompt"] == video.OPENING + "a fox"
 
 
 def test_lipsync_sends_the_sound(server, settings, picture, tmp_path):
@@ -289,9 +290,9 @@ def test_mock_clip(tmp_path, monkeypatch):
     monkeypatch.setattr(http, "transport", httpx.MockTransport(lambda r: pytest.fail("network used")))
     settings = Settings(data_dir=tmp_path, mock=True)
     model = video.get_model(settings, settings.video_model_standard)
-    job = video.submit(settings, ask(model.id, seconds=3, resolution="480p", generate_audio=True), "k")
+    job = video.submit(settings, ask(model.id, seconds=4, resolution="720p", generate_audio=True), "k")
     ticks = []
     out = tmp_path / "a.mp4"
     assert video.wait(settings, RemoteJob.from_json(job.to_json()), out, lambda: ticks.append(1)) == 0.0
-    assert mock.duration(out, lambda: None) == pytest.approx(3, abs=0.1)
+    assert mock.duration(out, lambda: None) == pytest.approx(4, abs=0.1)
     assert video.get_model(settings, "someone/else").id == "someone/else"

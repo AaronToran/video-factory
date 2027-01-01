@@ -85,21 +85,23 @@ your computer instead of paying OpenRouter for them.
 
 ## Settings and what they cost
 
-`quality` chooses the video model and the picture size. `premium` is the default. Each model can be changed in `.env`.
+`quality` chooses the video model and the picture size. `standard` is the default. Each model can be changed in `.env`.
 
 | `quality` | Picture | Model | Clip price | 45 s | 5 min | 15 min |
 |---|---|---|---|---|---|---|
 | `draft` | 480p, silent clips | Wan 2.2 at OpenRelay | $0.03 per second | about $3 | about $16 | about $50 |
-| `standard` | 720p | HappyWan at OpenRouter | $0.10 per second | about $6 | about $32 | about $97 |
-| `premium` (default) | 1080p | HappyWan at OpenRouter | $0.20 per second | about $11 | about $59 | about $177 |
+| `standard` (default) | 720p | Muse Video 2 at OpenRouter | $0.08 per second | about $5 | about $27 | about $80 |
+| `premium` | 1080p | HappyWan at OpenRouter | $0.20 per second | about $11 | about $59 | about $177 |
 
-The 45 second and 5 minute prices are the factory's own estimates for two real scripts, with the December 2026 price lists
-and a 15% allowance for retries. The `premium` prices are worked out from the `standard` ones with the higher clip price, and the
-15 minute column is three times the 5 minute one. The finished file is always 1080p;
+The prices are worked out from the factory's own estimates for two real scripts, a 45 second and a 5 minute one, with the
+December 2026 clip prices and a 15% allowance for retries. The 15 minute column is three times the 5 minute one. The finished file is always 1080p;
 lower qualities are scaled up. A 15 minute `premium` video costs more than the default limit of $120 for each project, so raise
 `VF_MAX_PROJECT_USD` and `VF_MAX_DAILY_USD` for one, or choose `standard`.
 
-For slightly better clips at about three times the price ($0.62 per second at 1080p), set
+Muse Video 2 follows the picture a shot starts from closely, but not exactly, so a shot that carries on from the one before may
+join less smoothly than with `premium`.
+
+For slightly better clips than HappyWan at about three times its price ($0.62 per second at 1080p), set
 `VF_VIDEO_MODEL_PREMIUM=bytedance/seedance-2.6`.
 
 `visuals` changes the price as much as `quality` does:
