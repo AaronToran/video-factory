@@ -1,6 +1,8 @@
-"""The background process that does the work, so a video keeps going when the calling AI disconnects.
+"""The background processes that do the work, so a video keeps going when the calling AI disconnects.
 
-There are two lanes, "plan" and "render", so a new script can be written while a long film renders.
+There are two lanes, "plan" and "render", so a new script can be written while long films render. Each lane has
+VF_VIDEOS_AT_ONCE slots. A worker process holds one slot and makes one video at a time, so a slow, stuck or crashed
+video only takes up its own slot. What they spend goes through one ledger in the store, which keeps the limits.
 """
 
 from __future__ import annotations
@@ -14,6 +16,9 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 
 from .config import Settings, load_settings
 from .errors import Cancelled, FactoryError
@@ -26,9 +31,10 @@ log = logging.getLogger("video_factory.worker")
 
 
 def ensure_worker(settings: Settings, store: Store) -> None:
-    """Start a worker for each lane that has work waiting. Extra workers leave by themselves."""
+    """Start a worker for each waiting job, up to the number of slots. One that finds no free slot leaves at once."""
     store.reap()
-    for lane in store.queued_kinds():
+    lanes = [lane for lane, n in store.queued_kinds().items() for _ in range(min(n, settings.videos_at_once))]
+    for lane in lanes:
         with open(settings.data_dir / f"worker-{lane}.log", "ab") as out:
             subprocess.Popen(
                 [sys.executable, "-m", "video_factory.worker", lane],
@@ -147,41 +153,56 @@ def auto_render(settings: Settings, store: Store, project_id: str) -> bool:
     return True
 
 
+@contextmanager
+def free_slot(data_dir: Path, lane: str, slots: int) -> Iterator[bool]:
+    """Hold one of the lane's slots. Gives False when all are taken. The system frees the slot of a process that dies."""
+    for n in range(1, slots + 1):
+        with open(data_dir / f"worker-{lane}-{n}.lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            yield True
+            return
+    yield False
+
+
+def work(store: Store, lane: str) -> None:
+    """Do the lane's jobs one after another, until there has been nothing to do for a while."""
+    idle_since = time.monotonic()
+    while time.monotonic() - idle_since < IDLE_SECONDS:
+        store.reap()
+        job = store.claim(lane)
+        if job is None:
+            time.sleep(1)
+            continue
+        run_job(load_settings(), store, job)
+        idle_since = time.monotonic()
+
+
 def main() -> None:
     lane = sys.argv[1] if len(sys.argv) > 1 else ""
     if lane not in LANES:
         sys.exit("usage: python -m video_factory.worker plan|render")
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", stream=sys.stderr)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(process)d] %(levelname)s %(message)s", stream=sys.stderr)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     settings = load_settings()
     store = Store(settings.data_dir)
-    with open(settings.data_dir / f"worker-{lane}.lock", "w") as lock:
-        # The current worker may be about to leave, so wait a little longer than it idles before giving up.
-        deadline = time.monotonic() + IDLE_SECONDS + 15
-        while True:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if time.monotonic() > deadline:
-                    return
-                time.sleep(2)
-        if sys.platform == "darwin" and (caffeinate := shutil.which("caffeinate")):
-            subprocess.Popen(
-                [caffeinate, "-i", "-w", str(os.getpid())],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        idle_since = time.monotonic()
-        while time.monotonic() - idle_since < IDLE_SECONDS:
-            store.reap()
-            job = store.claim(lane)
-            if job is None:
-                time.sleep(1)
-                continue
-            run_job(load_settings(), store, job)
-            idle_since = time.monotonic()
+    if sys.platform == "darwin" and (caffeinate := shutil.which("caffeinate")):
+        subprocess.Popen(
+            [caffeinate, "-i", "-w", str(os.getpid())],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    while True:
+        with free_slot(settings.data_dir, lane, settings.videos_at_once) as mine:
+            if not mine:
+                return  # each worker that holds a slot looks for waiting jobs again after giving it up
+            work(store, lane)
+        # A job may have arrived after the last look, when its own worker found this slot still taken.
+        if not store.queued_kinds().get(lane):
+            return
 
 
 if __name__ == "__main__":
