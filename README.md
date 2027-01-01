@@ -182,10 +182,10 @@ flows on.
 - **Code-drawn scenes in between:** the next clip goes on where the last clip stopped.
 - **Stills:** a still has its own picture, and the next clip goes on from the end of the still.
 - **Real footage:** its pictures are not sent to the video service, so the next clip starts from a new picture.
-- **The model matters:** HappyWan (`premium`) takes the last picture as its exact first frame. Muse Video 2 (`standard`) takes it only as
-  a guide, together with the pictures of the characters, so a join may show a small jump.
+- **The model:** HappyWan (`premium`) takes the last picture as its exact first frame. Muse Video 2 (`standard`) officially takes it only as a
+  guide, but in a real test of one join on each model, both went on without a visible jump.
 - **Time:** the clips of one scene are made one after another, because each needs the end of the one before. Different scenes are still
-  made side by side, three at a time.
+  made side by side, three at a time. In that test a 4 second Muse clip took 30 to 45 seconds to make, and a 2 second HappyWan clip about 2 minutes.
 - **Doing one clip again** also makes and charges the clips after it, up to the next new picture. The price you are shown includes them.
 - **Long scenes:** small faults can add up from clip to clip. A new scene starts fresh.
 
