@@ -60,6 +60,7 @@ PLANNING = ("script writing", "film transcript", "web research", "reference stud
 SCENE_USD = 0.20
 EXPLAINER_USD = 0.35
 REVIEW_USD = 0.15
+REVIEW_TIMEOUT = 300  # seconds; the finished video must not wait half an hour for an opinion on it
 LLM_CALL_USD = 0.40
 LINE_GAP = 0.15
 KEY_LIFETIME_SECONDS = 23 * 3600  # OpenRouter recognises a repeated order for 24 hours
@@ -222,6 +223,7 @@ class Studio:
         usd: float = LLM_CALL_USD,
         cap: float | None = None,
         web: bool = False,
+        timeout: float = llm.TIMEOUT,
     ) -> Any:
         spent: list[float] = []
         answer: list[Any] = []
@@ -231,7 +233,15 @@ class Studio:
             try:
                 answer.append(
                     llm.complete_json(
-                        self.s, system, user, model, images=pictures, tick=self.tick, on_cost=spent.append, web=web
+                        self.s,
+                        system,
+                        user,
+                        model,
+                        images=pictures,
+                        tick=self.tick,
+                        on_cost=spent.append,
+                        web=web,
+                        timeout=timeout,
                     )
                 )
             except Exception as e:
@@ -1500,6 +1510,7 @@ class Studio:
                 review.draw(done.file, spans, work, self.tick),
                 item="quality check",
                 usd=REVIEW_USD,
+                timeout=REVIEW_TIMEOUT,
             ).faults
             known = {s.shot_id for s in spans}
             faults = [f for f in faults if f.shot_id in known]

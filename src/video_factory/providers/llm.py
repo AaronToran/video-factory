@@ -38,6 +38,7 @@ def complete_json[M: BaseModel](
     tick: Tick,
     on_cost: OnCost | None = None,
     web: bool = False,
+    timeout: float = TIMEOUT,
 ) -> M:
     """Return a valid `model_cls`. An invalid answer is sent back once, with its mistakes, to be corrected.
 
@@ -52,7 +53,7 @@ def complete_json[M: BaseModel](
     ask = _ask_claude if settings.llm_provider == "claude_code" else _ask_openrouter
     request = user
     for repair in (False, True):
-        answer = ask(settings, system, request, model_cls.__name__, schema, images, tick, on_cost, web)
+        answer = ask(settings, system, request, model_cls.__name__, schema, images, tick, on_cost, web, timeout)
         try:
             return model_cls.model_validate(answer if isinstance(answer, dict) else _parse(answer))
         except ValueError as error:  # includes pydantic's ValidationError
@@ -109,6 +110,7 @@ def _ask_openrouter(
     tick: Tick,
     on_cost: OnCost | None,
     web: bool,
+    timeout: float,
 ) -> str:
     content: Any = user
     if images:
@@ -127,7 +129,7 @@ def _ask_openrouter(
     http = Http(settings)
     url = f"{OPENROUTER_BASE_URL}/chat/completions"
     try:
-        answer = http.request("POST", url, json=body, tick=tick, timeout=TIMEOUT)
+        answer = http.request("POST", url, json=body, tick=tick, timeout=timeout)
     except ModerationError:
         raise
     except ProviderError as error:
@@ -138,7 +140,7 @@ def _ask_openrouter(
         body["messages"][0]["content"] = (
             f"{system}\n\nAnswer with one JSON object and nothing else. It must follow this JSON Schema:\n{json.dumps(schema)}"
         )
-        answer = http.request("POST", url, json=body, tick=tick, timeout=TIMEOUT)
+        answer = http.request("POST", url, json=body, tick=tick, timeout=timeout)
 
     cost = (answer.get("usage") or {}).get("cost")
     if on_cost and cost:
@@ -169,6 +171,7 @@ def _ask_claude(
     tick: Tick,
     on_cost: OnCost | None,
     web: bool,
+    timeout: float,
 ) -> dict | str:
     """One answer from the `claude` command: no tools (web search if asked), no settings, no MCP servers, nothing saved.
 
@@ -190,7 +193,7 @@ def _ask_claude(
     args += ["--setting-sources", "", "--no-session-persistence"]
     with tempfile.TemporaryDirectory(prefix="video-factory-") as empty:
         code, stdout, stderr = run_program(
-            args, stdin=json.dumps(message) + "\n", env=claude_environment(), cwd=Path(empty), tick=tick, timeout=TIMEOUT
+            args, stdin=json.dumps(message) + "\n", env=claude_environment(), cwd=Path(empty), tick=tick, timeout=timeout
         )
     result = _last_result(stdout)
     said = Http(settings).scrub(str(result.get("result") or stderr.strip()[-400:] or f"exit code {code}"))
