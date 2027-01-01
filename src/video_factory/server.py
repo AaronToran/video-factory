@@ -217,6 +217,10 @@ def _next_step(p: Project, waiting_voice: int) -> str:
     return "Read `error`. Change what it names, then call render_video again; finished pieces are kept."
 
 
+def _waiting(s: Settings) -> str:
+    return f"Waiting to start. Up to {s.videos_at_once} videos are made at the same time (VF_VIDEOS_AT_ONCE in .env)."
+
+
 def _status(settings: Settings, store: Store, p: Project) -> VideoStatus:
     job = store.latest_job(p.id) or {}
     active = job.get("state") in ("queued", "running")
@@ -226,7 +230,7 @@ def _status(settings: Settings, store: Store, p: Project) -> VideoStatus:
         status=p.status,
         title=p.script.title if p.script else "",
         next_step=_next_step(p, waiting),
-        stage=(job.get("stage") or "Waiting for its turn") if active else "",
+        stage=(job.get("stage") or _waiting(settings)) if active else "",
         progress_percent=round(100 * job.get("progress", 0)) if active or p.status == "done" else 0,
         planned_seconds=round(p.script.planned_seconds, 1) if p.script else None,
         estimate=p.estimate if p.status != "done" else None,

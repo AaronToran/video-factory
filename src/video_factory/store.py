@@ -225,9 +225,12 @@ class Store:
             ).fetchone()
         return dict(row) if row else None
 
-    def queued_kinds(self) -> list[str]:
+    def queued_kinds(self) -> dict[str, int]:
+        """How many jobs of each kind are waiting."""
         with self._db() as db:
-            return [r[0] for r in db.execute("SELECT DISTINCT kind FROM jobs WHERE state='queued'")]
+            return dict(
+                db.execute("SELECT kind, COUNT(*) FROM jobs WHERE state='queued' GROUP BY kind").fetchall()
+            )
 
     # --- spending ---------------------------------------------------------------
     def reserve(self, project_id: str, item: str, usd: float, *, project_cap: float, daily_cap: float) -> int:

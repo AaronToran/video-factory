@@ -166,6 +166,8 @@ uv run video-factory serve --http
 
 Making a video takes minutes to hours, so `create_video` and `render_video` return at once and the work goes on in the
 background, even when your AI disconnects. Your AI asks `get_video` how far it is; the answer always includes `next_step`.
+Up to three videos are made at the same time, and a slow one does not hold up the others; `VF_VIDEOS_AT_ONCE` in `.env` changes
+the number. Further ones wait in line. The daily spending limit counts all of them together.
 Keep the computer on and awake. On a Mac, the factory prevents idle sleep while it works, but closing a laptop's lid pauses it.
 
 ## Videos that explain a topic
