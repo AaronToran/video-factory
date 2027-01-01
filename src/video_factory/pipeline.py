@@ -993,7 +993,7 @@ class Studio:
             faults = motion.check_html(scene.html)
             if not faults:
                 try:
-                    with self._motion_lock:  # one browser at a time: this Mac has 16 GB
+                    with self._motion_lock:  # one browser at a time, to spare memory
                         motion.render(scene.html, out, size=self.size, seconds=seconds, tick=self.tick)
                     return
                 except MediaError as e:

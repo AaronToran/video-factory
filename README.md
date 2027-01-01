@@ -1,25 +1,38 @@
 # Video factory
 
-An MCP server that makes finished videos, from 5 seconds to 15 minutes, for your own AI. Your AI calls it as a tool. It
-writes the script, draws the characters, animates the shots, records the voices, adds music, sound effects and captions,
+An MCP server that makes finished videos, from 5 seconds to 15 minutes, for any AI that can use MCP tools. Your AI
+calls it, and it writes the script, draws the characters, animates the shots, records the voices, adds music, sound effects and captions,
 and gives back one MP4 file.
 
 | You want | `mode` | What happens |
 |---|---|---|
 | A new short, story, anime or drama | `original` | Everything is invented from your idea |
-| Voice-over on film clips | `film_commentary` | It studies a film file on this Mac, picks clips, writes the narration and cuts it together |
-| "What if JoJo fought Gojo?" | `fan_crossover` | A new scene with existing characters |
+| Voice-over on film clips | `film_commentary` | It studies a film file on your computer, picks clips, writes the narration and cuts it together |
+| A "what if" crossover | `fan_crossover` | A new scene with characters from different shows or films |
 
 ## Set up
 
-You need macOS with [Homebrew](https://brew.sh).
+You need [uv](https://docs.astral.sh/uv/) (it brings Python 3.12 or newer), [ffmpeg](https://ffmpeg.org) built with libass, and
+[Node.js](https://nodejs.org) with npm. It was built and tested on macOS with Apple silicon. Linux has not been tested, and
+Windows is not supported.
 
-1. Install the tools: `brew install uv ffmpeg node`
-2. Download the project, then install its parts from inside its folder:
+1. Install the tools. On macOS with [Homebrew](https://brew.sh):
+
+```bash
+brew install uv ffmpeg node
+```
+
+2. Download the project and go into its folder. Run every later command from there.
 
 ```bash
 git clone https://github.com/AaronToran/video-factory.git
 ```
+```bash
+cd video-factory
+```
+
+3. Install its parts:
+
 ```bash
 uv sync
 ```
@@ -27,8 +40,13 @@ uv sync
 npm ci --ignore-scripts --prefix motion
 ```
 
-3. Put your keys in the `.env` file in this folder (if there is none, copy `.env.example` to `.env`). Git ignores `.env`.
-4. Check it:
+4. Make your settings file, then open `.env` and add your keys. Git ignores this file, so your keys are not shared.
+
+```bash
+cp .env.example .env
+```
+
+5. Check it:
 
 ```bash
 uv run video-factory check
@@ -58,7 +76,7 @@ uv run video-factory practice
 OpenRelay needs credit on the account first; the smallest deposit was $25 when this was written.
 
 **Scripts through Claude Code.** Set `VF_LLM_PROVIDER=claude_code` to write scripts with the `claude` command signed in on
-this Mac instead of paying OpenRouter for them.
+your computer instead of paying OpenRouter for them.
 
 ## Settings and what they cost
 
@@ -83,7 +101,7 @@ lower qualities are scaled up.
 | `stills` | Pictures with camera moves | far less, about $0.06 for each picture |
 | `motion_graphics` | Animated diagrams, titles and simple cartoons drawn by code | about $0.20 a scene, free with `claude_code` |
 
-For a 15 minute film in one go for about $90, use `standard` with `mixed`, and set the limit to $100.
+Prices change, so trust the estimate your AI shows you over this table.
 
 ### The spending limit your AI can set
 
@@ -94,17 +112,17 @@ For a 15 minute film in one go for about $90, use `standard` with `mixed`, and s
 - **Your own ceiling:** `VF_MAX_PROJECT_USD` (120) and `VF_MAX_DAILY_USD` (150) in `.env`. Your AI cannot go above them.
 
 Money is set aside before each purchase, and the render stops when the limit is reached. Writing the script happens before the
-price is known; it costs a few cents, and at most `VF_MAX_SCRIPT_USD` (3) for each project, rewrites included. Some services bill a minimum length or charge for a clip that
-failed, so also set a limit in your OpenRouter, ElevenLabs and OpenRelay accounts.
+price is known; it costs a few cents, and at most `VF_MAX_SCRIPT_USD` (3) for each project, rewrites included. Some services
+bill a minimum length or charge for a clip that failed, so also set a limit in your OpenRouter, ElevenLabs and OpenRelay accounts.
 
 Finished pieces are kept. After a failure, a cancel or a restart, `render_video` goes on from there and does not buy them again.
 Changing one shot buys only that shot. The film may get a little longer or shorter instead of changing the others.
 
 ## Connect your AI
 
-Replace `/path/to/video-factory` below with the full path of this folder (`pwd` prints it).
+Replace `/path/to/video-factory` below with the full path of the project folder (`pwd` prints it).
 
-For an AI on this Mac that starts MCP servers itself (if it cannot find `uv`, give the full path that `which uv` prints):
+For an AI on the same computer that starts MCP servers itself (if it cannot find `uv`, give the full path that `which uv` prints):
 
 ```json
 {
@@ -125,7 +143,7 @@ claude mcp add video-factory -- uv run --directory /path/to/video-factory video-
 
 For an AI that connects to an address: put a random password in `.env` as `VF_HTTP_TOKEN` (make one with
 `openssl rand -hex 24`), run the command below, and give your AI `http://127.0.0.1:8765/mcp` with the header
-`Authorization: Bearer <that password>`. Only programs on this Mac can connect.
+`Authorization: Bearer <that password>`. Only programs on the same computer can connect.
 
 ```bash
 uv run video-factory serve --http
@@ -133,7 +151,7 @@ uv run video-factory serve --http
 
 Making a video takes minutes to hours, so `create_video` and `render_video` return at once and the work goes on in the
 background, even when your AI disconnects. Your AI asks `get_video` how far it is; the answer always includes `next_step`.
-Keep the Mac plugged in with the lid open: it is kept from going to sleep by itself, but closing the lid stops it.
+Keep the computer on and awake. On a Mac, the factory prevents idle sleep while it works, but closing a laptop's lid pauses it.
 
 ## Your AI's own voice
 
@@ -141,7 +159,7 @@ Keep the Mac plugged in with the lid open: it is kept from going to sleep by its
 2. When the script is ready, `get_voice_script` returns every spoken line with its `line_id`, who says it, how it should
    sound and about how long it takes.
 3. Your AI records the lines and sends them with `submit_voice`. Each take has a `line_id` and one of `audio_path` (a file on
-   this Mac) or `audio_base64`. Optional settings:
+   the same computer) or `audio_base64`. Optional settings:
 
 | Setting | What it does |
 |---|---|
@@ -173,15 +191,15 @@ default model, Eleven v4, ignores `style` and `speed`.
 ### Examples to say to your AI
 
 - "Make a 60 second vertical anime: a lighthouse keeper befriends a storm. Spend up to $10."
-- "Make a 2 minute what-if: Jotaro against Gojo, time stop against Infinity, battle-anime style, 16:9. Show me the script and price first."
-- "Take /Users/me/Movies/film.mp4 and make a 90 second commentary on why the ending works." A `.srt` file with the same name
+- "Make a 2 minute what-if: a famous detective meets a famous vampire, noir style, 16:9. Show me the script and price first."
+- "Take /path/to/film.mp4 and make a 90 second commentary on why the ending works." A `.srt` file with the same name
   beside the film is used if there is one. Otherwise ElevenLabs writes down the speech, for $0.20 per hour of film.
 
 Files are in `data/projects/<project_id>/output/`: the video, and `description.txt` with a caption, hashtags and an AI notice.
 
 ## Limits
 
-- **Not yet tried with real keys.** Everything was tested with placeholder pictures and sound, and the requests to each service
+- **The paid services have not been tried for real yet.** Everything was tested with placeholder pictures and sound, and the requests to each service
   were tested against copies of their documented answers. Start with one short `draft` or `standard` video.
 - Generated shots can still get faces, hands or an outfit wrong. That is what `look_at_video` and `redo_shot` are for.
 - The video services decide what they accept. Some refuse famous characters. A refused picture stops the render with the reason;
