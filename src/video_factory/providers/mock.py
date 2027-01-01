@@ -40,6 +40,7 @@ def video_models() -> list[VideoModel]:
     seedance = {"video_tokens": "0.0000117", "video_tokens_1080p": "0.0000128"}
     heygen = {"duration_seconds_480p": "0.02", "duration_seconds_768p": "0.035", "duration_seconds_1080p": "0.075"}
     return [
+        VideoModel("alibaba/happywan", seconds, ("480p", "720p", "1080p"), frames=both, skus=wan, audio_toggle=True, **common),
         VideoModel("alibaba/wan-3.0", seconds, ("480p", "720p", "1080p"), frames=both, skus=wan, audio_toggle=True, **common),
         VideoModel("bytedance/seedance-2.6", seconds[2:], ("720p", "1080p"), frames=both, skus=seedance, audio_toggle=True, **common),
         VideoModel("heygen/heygen-video-1", seconds[3:], ("480p", "768p", "1080p"), frames=both[:1], skus=heygen, **common),

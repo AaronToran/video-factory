@@ -349,9 +349,10 @@ def create_video(
     quality: Annotated[
         Quality,
         Field(
-            description="draft: 480p and cheapest. standard: 720p. premium: 1080p, several times the price"
+            description="premium: 1080p, for finished videos. standard: 720p at half the clip price. "
+            "draft: 480p and cheapest, needs an OpenRelay account with Wan 2.2"
         ),
-    ] = "standard",
+    ] = "premium",
     style: Annotated[
         str, Field(description="A style name from check_setup (styles or explainer_styles), or a description of the look", max_length=1500)
     ] = "",

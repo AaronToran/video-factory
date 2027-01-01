@@ -4,9 +4,10 @@ import pytest
 from pydantic import ValidationError
 
 from video_factory import planner, store
-from video_factory.config import load_settings
+from video_factory.config import Settings, load_settings
 from video_factory.errors import BudgetError, ConfigError, InputError
 from video_factory.models import Brief, Character, Line, Script, Shot, Word
+from video_factory.pipeline import RESOLUTION
 from video_factory.store import Store
 
 
@@ -145,3 +146,8 @@ def test_budget(tmp_path):
 def test_project_id_cannot_leave_the_folder(tmp_path, bad):
     with pytest.raises(InputError):
         Store(tmp_path).project_dir(bad)
+
+
+def test_finished_videos_are_made_at_1080p_by_default(tmp_path):
+    settings, quality = Settings(data_dir=tmp_path), Brief(idea="a storm").quality
+    assert (settings.video_model(quality), RESOLUTION[quality]) == ("alibaba/happywan", "1080p")

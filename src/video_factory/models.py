@@ -121,7 +121,7 @@ class Brief(Model):
     mode: Mode = "original"
     duration_seconds: float = Field(45, ge=5, le=MAX_DURATION_SECONDS)
     aspect: Aspect = "9:16"
-    quality: Quality = "standard"
+    quality: Quality = "premium"
     style: str = Field("", max_length=1500)
     music: str = Field("", max_length=1500, description="Music brief; 'none' for no music")
     language: str = Field("en", pattern=r"^[a-z]{2}$")

@@ -65,9 +65,9 @@ uv run video-factory practice
 
 | Key | Used for | Needed? |
 |---|---|---|
-| `OPENROUTER_API_KEY` ([get one](https://openrouter.ai/keys)) | Pictures, standard and premium video, scripts | Yes |
+| `OPENROUTER_API_KEY` ([get one](https://openrouter.ai/keys)) | Pictures, `standard` and `premium` video, scripts | Yes |
 | `ELEVENLABS_API_KEY` ([get one](https://elevenlabs.io/app/developers)) | Voices, music, sound effects, reading a film's speech | Yes, unless your AI supplies the voice. Without it there is no generated music or sound effects |
-| `OPENRELAY_API_KEY` ([get one](https://openrelay.inc)) | The cheap `draft` video quality | Only for `draft` |
+| `OPENRELAY_API_KEY` ([get one](https://openrelay.inc)) | The cheap `draft` video quality | Only for `draft`, and not every account can use it |
 
 **OpenRelay key permissions.** Create a custom key and give it all three of these. The ready-made templates do not include
 `videos.write`, so a key made from one of them is refused:
@@ -76,24 +76,31 @@ uv run video-factory practice
 - `videos.read`, to follow and download it
 - access to the **Wan 2.2** models
 
-OpenRelay needs credit on the account first; the smallest deposit was $25 when this was written.
+OpenRelay needs credit on the account first; the smallest deposit was $25 when this was written. Its Wan 2.2 models are not
+available to every account at present: if `draft` fails with `model_not_found`, yours does not have them. Ask OpenRelay, or use
+another quality.
 
 **Scripts through Claude Code.** Set `VF_LLM_PROVIDER=claude_code` to write scripts with the `claude` command signed in on
 your computer instead of paying OpenRouter for them.
 
 ## Settings and what they cost
 
-`quality` chooses the video model. Each one can be changed in `.env`.
+`quality` chooses the video model and the picture size. `premium` is the default. Each model can be changed in `.env`.
 
 | `quality` | Picture | Model | Clip price | 45 s | 5 min | 15 min |
 |---|---|---|---|---|---|---|
 | `draft` | 480p, silent clips | Wan 2.2 at OpenRelay | $0.03 per second | about $3 | about $16 | about $50 |
-| `standard` | 720p | Wan 3.0 at OpenRouter | $0.10 per second | about $6 | about $32 | about $97 |
-| `premium` | 1080p | Seedance 2.6 at OpenRouter | about $0.62 per second | about $33 | about $173 | about $520 |
+| `standard` | 720p | HappyWan at OpenRouter | $0.10 per second | about $6 | about $32 | about $97 |
+| `premium` (default) | 1080p | HappyWan at OpenRouter | $0.20 per second | about $11 | about $59 | about $177 |
 
 The 45 second and 5 minute prices are the factory's own estimates for two real scripts, with the December 2026 price lists
-and a 15% allowance for retries. The 15 minute column is three times the 5 minute one. The finished file is always 1080p;
-lower qualities are scaled up.
+and a 15% allowance for retries. The `premium` prices are worked out from the `standard` ones with the higher clip price, and the
+15 minute column is three times the 5 minute one. The finished file is always 1080p;
+lower qualities are scaled up. A 15 minute `premium` video costs more than the default limit of $120 for each project, so raise
+`VF_MAX_PROJECT_USD` and `VF_MAX_DAILY_USD` for one, or choose `standard`.
+
+For slightly better clips at about three times the price ($0.62 per second at 1080p), set
+`VF_VIDEO_MODEL_PREMIUM=bytedance/seedance-2.6`.
 
 `visuals` changes the price as much as `quality` does:
 
@@ -283,7 +290,7 @@ Files are in `data/projects/<project_id>/output/`: the video, and `description.t
 ## Limits
 
 - **The paid services have not been tried for real yet.** Everything was tested with placeholder pictures and sound, and the requests to each service
-  were tested against copies of their documented answers. Start with one short `draft` or `standard` video.
+  were tested against copies of their documented answers. Start with one short `standard` video.
 - Generated shots can still get faces, hands or an outfit wrong. That is what `look_at_video` and `redo_shot` are for.
 - The video services decide what they accept. Some refuse famous characters. A refused picture stops the render with the reason;
   a refused or failed clip becomes a picture with a camera move, and a warning says so; `redo_shot` tries it again.
